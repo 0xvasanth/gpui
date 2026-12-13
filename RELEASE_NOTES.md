@@ -62,6 +62,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_renderer_wgpu: On Linux, a window's first GPU context is tried on a Vulkan-only `wgpu` instance before the `VULKAN | GL` one, and kept when it picks a hardware GPU the full selection would also pick: the GL backend's EGL and Mesa software stack are no longer loaded on machines with a hardware Vulkan GPU. Without one, or with `GPUI_DEVICE_ID` set, selection is as before. ([#452](https://github.com/zed-industries/gpui/pull/452))
 - gpui_platform_windows: Glyphs are shaped as emoji when the font's `COLR` table has version 0 layers for them, the only color glyphs DirectWrite is asked to draw. Glyphs with only `CBDT`, `sbix`, `SVG` or PNG images are drawn as text in the text color instead of as a black mask. Layout no longer calls `TranslateColorGlyphRun` for every glyph of a color font. ([#430](https://github.com/zed-industries/gpui/pull/430))
 - gpui_platform_macos, gpui_platform_windows: `App::on_missing_glyphs` reports a font as monospace when its `post` table sets `isFixedPitch`, as on Linux and the web, instead of asking Core Text or DirectWrite. ([#430](https://github.com/zed-industries/gpui/pull/430))
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
