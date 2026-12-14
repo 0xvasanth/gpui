@@ -1848,6 +1848,140 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_pending_focus_change_rematches_only_current_key(cx: &mut TestAppContext) {
+        use crate::{InteractiveElement as _, ParentElement as _};
+
+        struct View {
+            source: FocusHandle,
+            target: FocusHandle,
+            handled: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let target = self.target.clone();
+                let handled = self.handled.clone();
+                crate::div()
+                    .child(
+                        crate::div()
+                            .track_focus(&self.source)
+                            .key_context("Source")
+                            .on_action(move |_: &TestAction, window, cx| window.focus(&target, cx)),
+                    )
+                    .child(
+                        crate::div()
+                            .track_focus(&self.target)
+                            .key_context("Target")
+                            .on_action(move |_: &SecondaryTestAction, _, _| {
+                                handled.set(handled.get() + 1);
+                            }),
+                    )
+            }
+        }
+
+        let handled = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| View {
+            source: cx.focus_handle(),
+            target: cx.focus_handle(),
+            handled: handled.clone(),
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.source, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("ctrl-b", TestAction, Some("Source")),
+                KeyBinding::new("ctrl-b h", TestAction, Some("Source")),
+                KeyBinding::new("x y", SecondaryTestAction, Some("Source")),
+                KeyBinding::new("x", SecondaryTestAction, Some("Target")),
+            ]);
+        });
+        simulate_pending_binding(cx);
+        cx.update(|window, cx| {
+            assert!(window.set_pending_input_timeout_paused(&view, true, cx));
+        });
+        cx.simulate_keystrokes("x");
+        cx.update(|window, _| assert!(window.pending_input_is_none()));
+        assert_eq!(handled.get(), 1);
+    }
+
+    #[crate::test]
+    fn test_pending_focus_change_abandons_replay_after_refocus(cx: &mut TestAppContext) {
+        let (cx, action_count, secondary_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-b j k", TestAction, Some("Terminal")),
+                KeyBinding::new("j", SecondaryTestAction, Some("Terminal")),
+                KeyBinding::new("x y", SecondaryTestAction, Some("Terminal")),
+            ],
+        );
+        let _observer = cx.update(|_, cx| {
+            cx.observe_keystrokes(|event, window, cx| {
+                if event.keystroke.key == "b" {
+                    let source = window.focused(cx).unwrap();
+                    window.blur(cx);
+                    window.focus(&source, cx);
+                }
+            })
+        });
+        simulate_pending_binding(cx);
+        let owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
+        cx.update(|window, cx| {
+            assert!(window.set_pending_input_timeout_paused(&owner, true, cx));
+        });
+        cx.simulate_keystrokes("j x");
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(secondary_count.get(), 0);
+        cx.update(|window, _| {
+            let pending = window.pending_input().unwrap();
+            assert_eq!(pending.keystrokes().len(), 1);
+            assert_eq!(pending.keystrokes()[0].key, "x");
+            assert!(pending.timeout().is_none());
+        });
+    }
+
+    #[crate::test]
+    fn test_pending_focus_change_during_timeout_notification(cx: &mut TestAppContext) {
+        let (cx, action_count, _) = setup_pending_input_timeout_test(cx);
+        simulate_pending_binding(cx);
+        let changed = Rc::new(Cell::new(false));
+        let _observer = cx.update(|window, _| {
+            let changed = changed.clone();
+            window
+                .pending_input_observers
+                .insert(Box::new(move |window, cx| {
+                    if !window.has_pending_keystrokes() {
+                        let source = window.focused(cx).unwrap();
+                        window.blur(cx);
+                        window.focus(&source, cx);
+                        changed.set(true);
+                    }
+                    true
+                }))
+        });
+        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert!(changed.get());
+        assert_eq!(action_count.get(), 0);
+    }
+
+    #[crate::test]
+    fn test_pending_focus_change_during_modifier_press(cx: &mut TestAppContext) {
+        let (cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.update(|window, cx| {
+            let source = window.focused(cx).unwrap();
+            window.blur(cx);
+            window.focus(&source, cx);
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 0);
+        simulate_modifier_tap(cx, Modifiers::shift());
+        assert_eq!(action_count.get(), 1);
+    }
+
+    #[crate::test]
     fn test_pending_input_timeout_dispatches_shorter_binding(cx: &mut TestAppContext) {
         let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);

@@ -1653,7 +1653,7 @@ pub struct Window {
 #[derive(Clone, Debug, Default)]
 struct ModifierState {
     modifiers: Modifiers,
-    saw_other_input: bool,
+    standalone_press_generation: Option<u64>,
 }
 
 /// Tracks input event timestamps to determine if input is arriving at a high rate.
@@ -7200,15 +7200,16 @@ impl Window {
             self.draw(cx).clear(cx);
         }
 
-        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let mut focus_generation = self.focus_generation;
+        let mut node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let mut dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut keystroke: Option<Keystroke> = None;
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
             if event.modifiers.number_of_modifiers() == 0
                 && self.pending_modifier.modifiers.number_of_modifiers() == 1
-                && !self.pending_modifier.saw_other_input
+                && self.pending_modifier.standalone_press_generation == Some(focus_generation)
             {
                 let key = match self.pending_modifier.modifiers {
                     modifiers if modifiers.shift => Some("shift"),
@@ -7230,13 +7231,13 @@ impl Window {
             if self.pending_modifier.modifiers.number_of_modifiers() == 0
                 && event.modifiers.number_of_modifiers() == 1
             {
-                self.pending_modifier.saw_other_input = false
+                self.pending_modifier.standalone_press_generation = Some(focus_generation);
             } else if event.modifiers.number_of_modifiers() > 1 {
-                self.pending_modifier.saw_other_input = true
+                self.pending_modifier.standalone_press_generation = None;
             }
             self.pending_modifier.modifiers = event.modifiers
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
-            self.pending_modifier.saw_other_input = true;
+            self.pending_modifier.standalone_press_generation = None;
             keystroke = Some(key_down_event.keystroke.clone());
             if key_down_event.keystroke.key_char.is_some()
                 && matches!(
@@ -7270,6 +7271,9 @@ impl Window {
             cx,
         );
         if !cx.propagate_event {
+            if self.focus_generation != focus_generation {
+                return;
+            }
             self.finish_dispatch_key_event(
                 event,
                 Some(&keystroke),
@@ -7281,21 +7285,40 @@ impl Window {
             return;
         }
 
-        let mut currently_pending = self.pending_input.take().unwrap_or_default();
-        if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
-            currently_pending = PendingInput::default();
-        }
+        let mut currently_pending = self
+            .pending_input
+            .take()
+            .filter(|pending| pending.focus == self.focus)
+            .unwrap_or_default();
+        let match_result = loop {
+            if self.focus_generation != focus_generation {
+                currently_pending = PendingInput::default();
+                if self.invalidator.is_dirty() {
+                    self.draw(cx).clear(cx);
+                }
+                focus_generation = self.focus_generation;
+                node_id = self.focus_node_id_in_rendered_frame(self.focus);
+                dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+                if event.is::<ModifiersChangedEvent>() {
+                    self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+                    self.pending_input_changed(cx);
+                    return;
+                }
+            }
 
-        let match_result = self.rendered_frame.dispatch_tree.dispatch_key(
-            currently_pending.keystrokes,
-            keystroke.clone(),
-            &dispatch_path,
-        );
-
-        if !match_result.to_replay.is_empty() {
-            self.replay_pending_input(match_result.to_replay, cx);
-            cx.propagate_event = true;
-        }
+            let mut result = self.rendered_frame.dispatch_tree.dispatch_key(
+                mem::take(&mut currently_pending.keystrokes),
+                keystroke.clone(),
+                &dispatch_path,
+            );
+            if !result.to_replay.is_empty() {
+                self.replay_pending_input(mem::take(&mut result.to_replay), focus_generation, cx);
+                cx.propagate_event = true;
+            }
+            if self.focus_generation == focus_generation {
+                break result;
+            }
+        };
 
         if !match_result.pending.is_empty() {
             let previous_timeout = currently_pending.timeout.take();
@@ -7312,6 +7335,11 @@ impl Window {
                     accepts
                 });
 
+            if self.focus_generation != focus_generation {
+                self.pending_input_changed(cx);
+                cx.propagate_event = false;
+                return;
+            }
             let standalone_modifier = matches!(currently_pending.keystrokes.as_slice(), [keystroke] if keystroke.is_modifier_key());
             let needs_timeout = previous_timeout.is_some()
                 || match_result.pending_has_binding
@@ -7339,6 +7367,11 @@ impl Window {
 
         // Interceptors or replayed actions may have changed whether the input handler accepts text.
         let input_preference = self.input_preference(event, cx);
+        if self.focus_generation != focus_generation {
+            self.pending_input_changed(cx);
+            cx.propagate_event = false;
+            return;
+        }
         if input_preference == InputPreference::KeyBindings {
             for binding in match_result.bindings {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
@@ -7351,6 +7384,11 @@ impl Window {
                         cx,
                     );
                     self.pending_input_changed(cx);
+                    return;
+                }
+                if self.focus_generation != focus_generation {
+                    self.pending_input_changed(cx);
+                    cx.propagate_event = false;
                     return;
                 }
             }
@@ -7411,8 +7449,9 @@ impl Window {
             .dispatch_tree
             .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
 
+        let focus_generation = self.focus_generation;
         self.pending_input_changed(cx);
-        self.replay_pending_input(to_replay, cx)
+        self.replay_pending_input(to_replay, focus_generation, cx)
     }
 
     fn finish_dispatch_key_event(
@@ -7622,11 +7661,19 @@ impl Window {
             .map(|pending_input| pending_input.keystrokes())
     }
 
-    fn replay_pending_input(&mut self, replays: SmallVec<[Replay; 1]>, cx: &mut App) {
+    fn replay_pending_input(
+        &mut self,
+        replays: SmallVec<[Replay; 1]>,
+        focus_generation: u64,
+        cx: &mut App,
+    ) {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         'replay: for replay in replays {
+            if self.focus_generation != focus_generation {
+                return;
+            }
             let event = KeyDownEvent {
                 keystroke: replay.keystroke.clone(),
                 is_held: false,
@@ -7646,10 +7693,13 @@ impl Window {
                     );
                     continue 'replay;
                 }
+                if self.focus_generation != focus_generation {
+                    return;
+                }
             }
 
             self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
-            if !cx.propagate_event {
+            if !cx.propagate_event || self.focus_generation != focus_generation {
                 continue 'replay;
             }
             if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
