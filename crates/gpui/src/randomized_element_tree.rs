@@ -24,6 +24,79 @@ use std::{
     rc::{Rc, Weak},
 };
 
+// Keep these helpers with the shared fixture: gpui-bench-compare copies this
+// file to both revisions, including baselines that predate the counters.
+/// Instances in a finished scene, not draw calls or GPU shader invocations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(missing_docs)]
+pub struct PrimitiveCounts {
+    pub quads: usize,
+    pub shadows: usize,
+    pub paths: usize,
+    pub underlines: usize,
+    pub monochrome_sprites: usize,
+    pub subpixel_sprites: usize,
+    pub polychrome_sprites: usize,
+    pub surfaces: usize,
+    pub native_views: usize,
+}
+
+impl PrimitiveCounts {
+    /// Total instances across all primitive kinds.
+    pub fn total(self) -> usize {
+        let Self {
+            quads,
+            shadows,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            native_views,
+        } = self;
+        quads
+            + shadows
+            + paths
+            + underlines
+            + monochrome_sprites
+            + subpixel_sprites
+            + polychrome_sprites
+            + surfaces
+            + native_views
+    }
+}
+
+impl crate::Scene {
+    /// Report the finished scene outside timing, without instrumenting painting.
+    #[cfg(feature = "bench-support")]
+    pub fn report_scene_stats(&self, label: std::fmt::Arguments<'_>) {
+        if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
+            let counts = self.primitive_counts();
+            eprintln!(
+                "scene stats {label}: batches={}, primitives={} {counts:?}",
+                self.batches().count(),
+                counts.total()
+            );
+        }
+    }
+
+    /// Count the output, including cached draws.
+    pub fn primitive_counts(&self) -> PrimitiveCounts {
+        PrimitiveCounts {
+            quads: self.quads.len(),
+            shadows: self.shadows.len(),
+            paths: self.paths.len(),
+            underlines: self.underlines.len(),
+            monochrome_sprites: self.monochrome_sprites.len(),
+            subpixel_sprites: self.subpixel_sprites.len(),
+            polychrome_sprites: self.polychrome_sprites.len(),
+            surfaces: self.surfaces.len(),
+            native_views: self.native_views.len(),
+        }
+    }
+}
+
 /// Dispatched to no one: the action generated elements register handlers for. Not
 /// registered, so builds that enable `bench-support` through feature unification (such as
 /// the workspace's tests) don't gain an action namespace.
@@ -3492,7 +3565,7 @@ mod tests {
         tabs: Vec<TabOperation>,
         focus: Option<usize>,
         mouse_listeners: usize,
-        counts: crate::PrimitiveCounts,
+        counts: PrimitiveCounts,
         quads: Vec<crate::Quad>,
         shadows: Vec<crate::Shadow>,
         underlines: Vec<crate::Underline>,

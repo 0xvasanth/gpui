@@ -70,80 +70,8 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
 }
 
-/// Instances in a finished scene, not draw calls or GPU shader invocations.
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[expect(missing_docs)]
-pub struct PrimitiveCounts {
-    pub quads: usize,
-    pub shadows: usize,
-    pub paths: usize,
-    pub underlines: usize,
-    pub monochrome_sprites: usize,
-    pub subpixel_sprites: usize,
-    pub polychrome_sprites: usize,
-    pub surfaces: usize,
-    pub native_views: usize,
-}
-
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-impl PrimitiveCounts {
-    /// Total instances across all primitive kinds.
-    pub fn total(self) -> usize {
-        let Self {
-            quads,
-            shadows,
-            paths,
-            underlines,
-            monochrome_sprites,
-            subpixel_sprites,
-            polychrome_sprites,
-            surfaces,
-            native_views,
-        } = self;
-        quads
-            + shadows
-            + paths
-            + underlines
-            + monochrome_sprites
-            + subpixel_sprites
-            + polychrome_sprites
-            + surfaces
-            + native_views
-    }
-}
-
 #[expect(missing_docs)]
 impl Scene {
-    /// Print the same diagnostics for CPU-only and presented scenes outside timing.
-    #[cfg(feature = "bench-support")]
-    pub fn report_scene_stats(&self, label: std::fmt::Arguments<'_>) {
-        if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
-            let counts = self.primitive_counts();
-            eprintln!(
-                "scene stats {label}: batches={}, primitives={} {counts:?}",
-                self.batches().count(),
-                counts.total()
-            );
-        }
-    }
-
-    /// Count the output, including cached draws, without instrumenting the paint loop.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    pub fn primitive_counts(&self) -> PrimitiveCounts {
-        PrimitiveCounts {
-            quads: self.quads.len(),
-            shadows: self.shadows.len(),
-            paths: self.paths.len(),
-            underlines: self.underlines.len(),
-            monochrome_sprites: self.monochrome_sprites.len(),
-            subpixel_sprites: self.subpixel_sprites.len(),
-            polychrome_sprites: self.polychrome_sprites.len(),
-            surfaces: self.surfaces.len(),
-            native_views: self.native_views.len(),
-        }
-    }
-
     pub fn clear(&mut self) {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
