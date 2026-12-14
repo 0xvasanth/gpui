@@ -87,32 +87,6 @@ x11rb::atom_manager! {
     }
 }
 
-fn wm_supports_atom(
-    xcb: &XCBConnection,
-    atoms: &XcbAtoms,
-    root: xproto::Window,
-    target_atom: xproto::Atom,
-) -> bool {
-    let Ok(reply) = get_reply(
-        || "Failed to get _NET_SUPPORTED",
-        xcb.get_property(
-            false,
-            root,
-            atoms._NET_SUPPORTED,
-            xproto::AtomEnum::ATOM,
-            0,
-            1024,
-        ),
-    ) else {
-        return false;
-    };
-    reply
-        .value
-        .chunks_exact(4)
-        .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-        .any(|atom| atom == target_atom)
-}
-
 fn query_render_extent(
     xcb: &Rc<XCBConnection>,
     x_window: xproto::Window,
@@ -529,6 +503,7 @@ impl X11WindowState {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
+        supports_net_moveresize_window: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -890,8 +865,8 @@ impl X11WindowState {
             }
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
-            let supports_net_moveresize_window = params.kind != WindowKind::PopUp
-                && wm_supports_atom(xcb, atoms, visual_set.root, atoms._NET_MOVERESIZE_WINDOW);
+            let supports_net_moveresize_window =
+                params.kind != WindowKind::PopUp && supports_net_moveresize_window;
 
             Ok(Self {
                 parent,
@@ -993,6 +968,7 @@ impl X11Window {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
+        supports_net_moveresize_window: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -1012,6 +988,7 @@ impl X11Window {
                 params,
                 xcb,
                 client_side_decorations_supported,
+                supports_net_moveresize_window,
                 x_main_screen_index,
                 x_window,
                 atoms,

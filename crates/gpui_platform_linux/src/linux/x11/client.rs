@@ -206,6 +206,7 @@ pub(crate) struct X11ClientState {
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    supports_net_moveresize_window: bool,
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -419,8 +420,10 @@ impl X11Connection {
 
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, root);
-        let gtk_frame_extents_supported =
-            check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
+        let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
+        let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
+        let supports_net_moveresize_window =
+            supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW);
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -527,6 +530,7 @@ impl X11Connection {
                 xcb_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
+                supports_net_moveresize_window,
                 x_root_index,
                 resource_database,
                 atoms,
@@ -1702,6 +1706,7 @@ impl X11Client {
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
+        let supports_net_moveresize_window = state.supports_net_moveresize_window;
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
@@ -1721,6 +1726,7 @@ impl X11Client {
             params,
             &xcb_connection,
             client_side_decorations_supported,
+            supports_net_moveresize_window,
             x_root_index,
             x_window,
             &atoms,
@@ -2345,11 +2351,11 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
     method1 || method2 || method3
 }
 
-fn check_gtk_frame_extents_supported(
+fn read_net_supported(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     root: xproto::Window,
-) -> bool {
+) -> Vec<u32> {
     let Some(supported_atoms) = get_reply(
         || "Failed to get _NET_SUPPORTED",
         xcb_connection.get_property(
@@ -2362,16 +2368,14 @@ fn check_gtk_frame_extents_supported(
         ),
     )
     .log_with_level(Level::Debug) else {
-        return false;
+        return Vec::new();
     };
 
-    let supported_atom_ids: Vec<u32> = supported_atoms
+    supported_atoms
         .value
         .chunks_exact(4)
         .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-        .collect();
-
-    supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+        .collect()
 }
 
 fn xdnd_enter_atom(

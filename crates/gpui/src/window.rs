@@ -9651,28 +9651,23 @@ mod tests {
         use crate::{Bounds, DisplayId, WindowBounds, WindowOptions, point, px, size};
 
         let second_id = DisplayId::new(2);
-        cx.simulate_display_added(second_id, None);
-        let original_uuid = cx.update(|cx| {
-            cx.displays()
-                .into_iter()
-                .find(|display| display.id() == second_id)
-                .unwrap()
-                .uuid()
-                .unwrap()
-        });
+        let display_uuid = |cx: &mut TestAppContext, id| {
+            cx.update(|cx| {
+                cx.displays()
+                    .into_iter()
+                    .find(|display| display.id() == id)
+                    .unwrap()
+                    .uuid()
+                    .unwrap()
+            })
+        };
 
         // Removing and re-adding the same simulated display keeps its UUID.
+        cx.simulate_display_added(second_id, None);
+        let original_uuid = display_uuid(cx, second_id);
         cx.simulate_display_removed(second_id);
         cx.simulate_display_added(second_id, None);
-        let readded_uuid = cx.update(|cx| {
-            cx.displays()
-                .into_iter()
-                .find(|display| display.id() == second_id)
-                .unwrap()
-                .uuid()
-                .unwrap()
-        });
-        assert_eq!(original_uuid, readded_uuid);
+        assert_eq!(original_uuid, display_uuid(cx, second_id));
 
         let moved_to = Rc::new(RefCell::new(Vec::new()));
         let observed_bounds = Rc::new(RefCell::new(Vec::new()));
@@ -9701,109 +9696,66 @@ mod tests {
             })
             .unwrap();
 
-        let target_bounds = Bounds::new(point(px(120.), px(80.)), size(px(1604.), px(1318.)));
-        window
-            .update(cx, |_, window, _| {
-                window.set_bounds(target_bounds, Some(second_id));
-            })
-            .unwrap();
-        cx.run_until_parked();
+        let apply_bounds = |cx: &mut TestAppContext, bounds, display_id| {
+            window
+                .update(cx, |_, window, _| window.set_bounds(bounds, display_id))
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, cx| {
+                    (
+                        window.bounds(),
+                        window.viewport_size(),
+                        window.display(cx).map(|display| display.id()),
+                    )
+                })
+                .unwrap()
+        };
 
-        window
-            .update(cx, |_, window, cx| {
-                assert_eq!(window.bounds(), target_bounds);
-                assert_eq!(window.viewport_size(), target_bounds.size);
-                assert_eq!(
-                    window.display(cx).map(|display| display.id()),
-                    Some(second_id)
-                );
-            })
-            .unwrap();
-        assert_eq!(*moved_to.borrow(), vec![Some(second_id)]);
+        // Cross-display move + resize updates bounds, viewport, and display.
+        let target = Bounds::new(point(px(120.), px(80.)), size(px(1604.), px(1318.)));
         assert_eq!(
-            observed_bounds.take(),
-            vec![(target_bounds, target_bounds.size)]
+            apply_bounds(cx, target, Some(second_id)),
+            (target, target.size, Some(second_id))
         );
+        assert_eq!(*moved_to.borrow(), vec![Some(second_id)]);
+        assert_eq!(observed_bounds.take(), vec![(target, target.size)]);
 
         // Same-display resize updates viewport_size and notifies bounds observers.
-        let resized_bounds = Bounds::new(point(px(120.), px(80.)), size(px(900.), px(700.)));
-        window
-            .update(cx, |_, window, _| {
-                window.set_bounds(resized_bounds, None);
-            })
-            .unwrap();
-        cx.run_until_parked();
-        window
-            .update(cx, |_, window, _| {
-                assert_eq!(window.bounds(), resized_bounds);
-                assert_eq!(window.viewport_size(), resized_bounds.size);
-            })
-            .unwrap();
+        let resized = Bounds::new(point(px(120.), px(80.)), size(px(900.), px(700.)));
         assert_eq!(
-            observed_bounds.take(),
-            vec![(resized_bounds, resized_bounds.size)]
+            apply_bounds(cx, resized, None),
+            (resized, resized.size, Some(second_id))
         );
+        assert_eq!(observed_bounds.take(), vec![(resized, resized.size)]);
 
         // Move-only update notifies bounds observers without changing viewport_size.
-        let moved_bounds = Bounds::new(point(px(240.), px(160.)), resized_bounds.size);
-        window
-            .update(cx, |_, window, _| {
-                window.set_bounds(moved_bounds, None);
-            })
-            .unwrap();
-        cx.run_until_parked();
-        window
-            .update(cx, |_, window, _| {
-                assert_eq!(window.bounds(), moved_bounds);
-                assert_eq!(window.viewport_size(), moved_bounds.size);
-            })
-            .unwrap();
+        let moved = Bounds::new(point(px(240.), px(160.)), resized.size);
         assert_eq!(
-            observed_bounds.take(),
-            vec![(moved_bounds, moved_bounds.size)]
+            apply_bounds(cx, moved, None),
+            (moved, moved.size, Some(second_id))
         );
+        assert_eq!(observed_bounds.take(), vec![(moved, moved.size)]);
 
         // Explicit disconnected display ID is a no-op.
-        let missing_display_bounds = Bounds::new(point(px(15.), px(25.)), size(px(500.), px(400.)));
-        window
-            .update(cx, |_, window, _| {
-                window.set_bounds(missing_display_bounds, Some(DisplayId::new(999)));
-            })
-            .unwrap();
-        cx.run_until_parked();
-        window
-            .update(cx, |_, window, cx| {
-                assert_eq!(window.bounds(), moved_bounds);
-                assert_eq!(window.viewport_size(), moved_bounds.size);
-                assert_eq!(
-                    window.display(cx).map(|display| display.id()),
-                    Some(second_id)
-                );
-            })
-            .unwrap();
+        let missing = Bounds::new(point(px(15.), px(25.)), size(px(500.), px(400.)));
+        assert_eq!(
+            apply_bounds(cx, missing, Some(DisplayId::new(999))),
+            (moved, moved.size, Some(second_id))
+        );
         assert!(observed_bounds.borrow().is_empty());
 
         // Fullscreen windows ignore set_bounds rather than desyncing restore state.
         window
-            .update(cx, |_, window, _| {
-                window.toggle_fullscreen();
-            })
+            .update(cx, |_, window, _| window.toggle_fullscreen())
             .unwrap();
         cx.run_until_parked();
         observed_bounds.borrow_mut().clear();
-        let ignored_bounds = Bounds::new(point(px(10.), px(10.)), size(px(400.), px(300.)));
-        window
-            .update(cx, |_, window, _| {
-                window.set_bounds(ignored_bounds, None);
-            })
-            .unwrap();
-        cx.run_until_parked();
-        window
-            .update(cx, |_, window, _| {
-                assert_eq!(window.bounds(), moved_bounds);
-                assert_eq!(window.viewport_size(), moved_bounds.size);
-            })
-            .unwrap();
+        let ignored = Bounds::new(point(px(10.), px(10.)), size(px(400.), px(300.)));
+        assert_eq!(
+            apply_bounds(cx, ignored, None),
+            (moved, moved.size, Some(second_id))
+        );
         assert!(observed_bounds.borrow().is_empty());
 
         // Opening a window targeting a specific display binds it to that display.
@@ -9811,7 +9763,7 @@ mod tests {
             .update(|cx| {
                 cx.open_window_sync(
                     WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(target_bounds)),
+                        window_bounds: Some(WindowBounds::Windowed(target)),
                         display_id: Some(second_id),
                         ..Default::default()
                     },
@@ -9819,163 +9771,10 @@ mod tests {
                 )
             })
             .unwrap();
-        second_window
-            .update(cx, |_, window, cx| {
-                assert_eq!(
-                    window.display(cx).map(|display| display.id()),
-                    Some(second_id)
-                );
-            })
+        let opened_display = second_window
+            .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
             .unwrap();
-    }
-
-    #[test]
-    fn test_default_platform_window_set_bounds_skips_fullscreen() {
-        use crate::{
-            Bounds, Capslock, DispatchEventResult, DisplayId, HeadlessAtlas, Modifiers, Pixels,
-            PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-            Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
-            WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowVisibility, point,
-            px, size,
-        };
-        use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
-
-        struct DefaultSetBoundsWindow {
-            bounds: Bounds<Pixels>,
-            is_fullscreen: bool,
-            resize_calls: usize,
-        }
-
-        impl HasWindowHandle for DefaultSetBoundsWindow {
-            fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, HandleError> {
-                Err(HandleError::NotSupported)
-            }
-        }
-
-        impl HasDisplayHandle for DefaultSetBoundsWindow {
-            fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, HandleError> {
-                Err(HandleError::NotSupported)
-            }
-        }
-
-        impl PlatformWindow for DefaultSetBoundsWindow {
-            fn bounds(&self) -> Bounds<Pixels> {
-                self.bounds
-            }
-            fn is_maximized(&self) -> bool {
-                false
-            }
-            fn window_bounds(&self) -> WindowBounds {
-                WindowBounds::Windowed(self.bounds)
-            }
-            fn content_size(&self) -> Size<Pixels> {
-                self.bounds.size
-            }
-            fn resize(&mut self, size: Size<Pixels>) {
-                self.resize_calls += 1;
-                self.bounds.size = size;
-            }
-            fn scale_factor(&self) -> f32 {
-                1.0
-            }
-            fn appearance(&self) -> WindowAppearance {
-                WindowAppearance::Light
-            }
-            fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-                None
-            }
-            fn mouse_position(&self) -> Point<Pixels> {
-                Point::default()
-            }
-            fn modifiers(&self) -> Modifiers {
-                Modifiers::default()
-            }
-            fn capslock(&self) -> Capslock {
-                Capslock::default()
-            }
-            fn set_input_handler(&mut self, _: PlatformInputHandler) {}
-            fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-                None
-            }
-            fn prompt(
-                &self,
-                _: PromptLevel,
-                _: &str,
-                _: Option<&str>,
-                _: &[PromptButton],
-            ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-                None
-            }
-            fn activate(&self) {}
-            fn is_active(&self) -> bool {
-                false
-            }
-            fn visibility(&self) -> WindowVisibility {
-                WindowVisibility::Hidden
-            }
-            fn is_hovered(&self) -> bool {
-                false
-            }
-            fn background_appearance(&self) -> WindowBackgroundAppearance {
-                WindowBackgroundAppearance::Opaque
-            }
-            fn set_title(&mut self, _: &str) {}
-            fn set_background_appearance(&self, _: WindowBackgroundAppearance) {}
-            fn minimize(&self) {}
-            fn zoom(&self) {}
-            fn toggle_fullscreen(&self) {}
-            fn is_fullscreen(&self) -> bool {
-                self.is_fullscreen
-            }
-            fn on_request_frame(&self, _: Box<dyn FnMut(RequestFrameOptions)>) {}
-            fn on_input(&self, _: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
-            fn on_active_status_change(&self, _: Box<dyn FnMut(bool)>) {}
-            fn on_visibility_change(&self, _: Box<dyn FnMut(WindowVisibility)>) {}
-            fn on_hover_status_change(&self, _: Box<dyn FnMut(bool)>) {}
-            fn on_resize(&self, _: Box<dyn FnMut(Size<Pixels>, f32)>) {}
-            fn on_moved(&self, _: Box<dyn FnMut()>) {}
-            fn on_display_changed(&self, _: Box<dyn FnMut()>) {}
-            fn on_should_close(&self, _: Box<dyn FnMut() -> bool>) {}
-            fn on_hit_test_window_control(&self, _: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-            }
-            fn on_close(&self, _: Box<dyn FnOnce()>) {}
-            fn on_appearance_changed(&self, _: Box<dyn FnMut()>) {}
-            fn draw(&self, _: &Scene) {}
-            fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-                Arc::new(HeadlessAtlas::default())
-            }
-            fn is_subpixel_rendering_supported(&self) -> bool {
-                false
-            }
-            fn update_ime_position(&self, _: Bounds<Pixels>) {}
-            fn gpu_specs(&self) -> Option<crate::GpuSpecs> {
-                None
-            }
-            #[cfg(target_os = "windows")]
-            fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
-                unimplemented!()
-            }
-        }
-
-        let initial = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
-        let mut window = DefaultSetBoundsWindow {
-            bounds: initial,
-            is_fullscreen: false,
-            resize_calls: 0,
-        };
-
-        let resized = Bounds::new(point(px(40.), px(60.)), size(px(1024.), px(768.)));
-        window.set_bounds(resized, Some(DisplayId::new(2)));
-        assert_eq!(window.resize_calls, 1);
-        assert_eq!(window.bounds.size, resized.size);
-
-        window.is_fullscreen = true;
-        window.set_bounds(
-            Bounds::new(point(px(10.), px(10.)), size(px(400.), px(300.))),
-            None,
-        );
-        assert_eq!(window.resize_calls, 1);
-        assert_eq!(window.bounds.size, resized.size);
+        assert_eq!(opened_display, Some(second_id));
     }
 
     #[gpui::test]

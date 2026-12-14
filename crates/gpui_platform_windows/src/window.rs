@@ -803,28 +803,17 @@ impl PlatformWindow for WindowsWindow {
                 if unsafe { IsIconic(this.hwnd) }.as_bool() {
                     return;
                 }
-                let (physical_bounds, border_offset) = match display_id {
+                let scale_factor = match display_id {
                     Some(display_id) => {
                         let Some(display) = WindowsDisplay::new(display_id) else {
                             return;
                         };
-                        let physical_bounds = bounds.to_device_pixels(display.scale_factor());
-                        let border_offset = if display.handle == this.state.display.get().handle {
-                            None
-                        } else {
-                            this.state
-                                .border_offset
-                                .for_dpi(this.hwnd, display.dpi(), this.hide_title_bar)
-                                .log_err()
-                        };
-                        (physical_bounds, border_offset)
+                        display.scale_factor()
                     }
-                    None => (bounds.to_device_pixels(this.state.scale_factor.get()), None),
+                    None => this.state.scale_factor.get(),
                 };
-                let rect = calculate_window_rect(
-                    physical_bounds,
-                    border_offset.as_ref().unwrap_or(&this.state.border_offset),
-                );
+                let physical_bounds = bounds.to_device_pixels(scale_factor);
+                let rect = calculate_window_rect(physical_bounds, &this.state.border_offset);
 
                 this.state
                     .pending_dpi_change_bounds
@@ -1704,25 +1693,14 @@ impl WindowBorderOffset {
         Ok(this)
     }
 
-    /// Computes frame offsets from the window's current styles at `dpi` without mutating `self`.
-    pub(crate) fn for_dpi(
-        &self,
-        hwnd: HWND,
-        dpi: u32,
-        hide_title_bar: bool,
-    ) -> anyhow::Result<Self> {
+    /// Recomputes the frame from the window's current styles at `dpi`.
+    pub(crate) fn update(&self, hwnd: HWND, dpi: u32, hide_title_bar: bool) -> anyhow::Result<()> {
         let style = WINDOW_STYLE(get_window_long(hwnd, GWL_STYLE) as _);
         let ex_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
         let new = Self::new(style, ex_style, dpi, hide_title_bar)?;
         if hide_title_bar && self.top_offset.get() > 0 {
             new.set_top(visible_frame_thickness(hwnd).unwrap_or(self.top_offset.get()));
         }
-        Ok(new)
-    }
-
-    /// Recomputes the frame from the window's current styles at `dpi`.
-    pub(crate) fn update(&self, hwnd: HWND, dpi: u32, hide_title_bar: bool) -> anyhow::Result<()> {
-        let new = self.for_dpi(hwnd, dpi, hide_title_bar)?;
         self.left_offset.set(new.left_offset.get());
         self.top_offset.set(new.top_offset.get());
         self.width_offset.set(new.width_offset.get());
