@@ -39,7 +39,8 @@ use objc2_app_kit::{
     NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
+    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSNotificationCenter, NSProcessInfo,
+    NSString, NSURL,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -1356,12 +1357,7 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
         // Posted when sleeping displays wake without a full system wake or
         // display-parameter change.
         let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
-        workspace_center.addObserver_selector_name_object(
-            this,
-            sel!(onScreenParametersChange:),
-            Some(NSWorkspaceScreensDidWakeNotification),
-            None,
-        );
+        register_screen_wake_observer(&workspace_center, this);
         let platform = get_mac_platform(this);
         let callback = {
             let mut state = platform.0.lock();
@@ -1376,6 +1372,22 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
         if let Some(callback) = callback {
             callback();
         }
+    }
+}
+
+/// `observer` must declare `onScreenParametersChange:` with the notification-handler
+/// signature and outlive its registration on `center` (for the app delegate, the process lifetime).
+fn register_screen_wake_observer(center: &NSNotificationCenter, observer: &AnyObject) {
+    // SAFETY: `observer` declares `onScreenParametersChange:` matching the
+    // `NSNotificationCenter` observer signature, and the app delegate lives for
+    // the process lifetime.
+    unsafe {
+        center.addObserver_selector_name_object(
+            observer,
+            sel!(onScreenParametersChange:),
+            Some(NSWorkspaceScreensDidWakeNotification),
+            None,
+        );
     }
 }
 
@@ -1651,4 +1663,49 @@ unsafe extern "C" {
     pub(super) static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
     pub(super) static kTISPropertyInputSourceType: CFStringRef;
     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static SCREEN_WAKE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn screen_wake_observer_receives_screens_did_wake_notification() {
+        autoreleasepool(|_| {
+            SCREEN_WAKE_COUNT.store(0, Ordering::SeqCst);
+            let center = NSNotificationCenter::new();
+            // SAFETY: registers a unique test observer class declaring the
+            // exact selector expected by `register_screen_wake_observer`.
+            let observer: Retained<AnyObject> = unsafe {
+                let class = ClassBuilder::new(c"GPUIScreenWakeTestObserver", class!(NSObject))
+                    .map(|mut builder| {
+                        builder.add_method(
+                            sel!(onScreenParametersChange:),
+                            on_test_screen_wake as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                        );
+                        builder.register()
+                    })
+                    .unwrap_or_else(|| class!(GPUIScreenWakeTestObserver));
+                msg_send![class, new]
+            };
+
+            register_screen_wake_observer(&center, &observer);
+            // SAFETY: `NSWorkspaceScreensDidWakeNotification` is an AppKit
+            // constant notification name and `center` is a live local
+            // `NSNotificationCenter`.
+            unsafe {
+                center.postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
+                center.removeObserver(&observer);
+            }
+
+            assert_eq!(SCREEN_WAKE_COUNT.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    extern "C-unwind" fn on_test_screen_wake(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
+        SCREEN_WAKE_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
 }

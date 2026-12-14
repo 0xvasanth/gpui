@@ -3583,7 +3583,10 @@ impl Window {
         }))
     }
 
-    /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
+    /// Returns the bounds of the current window in the coordinate space of its
+    /// [`PlatformDisplay::bounds`] (display-local outer frame on macOS,
+    /// display-scaled virtual-desktop client bounds on Windows, X screen
+    /// coordinates including client-side decoration insets on X11).
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.platform_window.bounds()
     }
@@ -3629,11 +3632,19 @@ impl Window {
         self.platform_window.resize(size);
     }
 
-    /// Sets the window's bounds (origin and size), relative to `display_id`
-    /// (or the window's current display when `None`).
+    /// Sets the window's bounds (origin and size) on `display_id` (or the
+    /// window's current display when `None`).
     ///
-    /// Platforms that do not let applications position top-level windows (such
-    /// as Wayland, web, or iOS) resize the window to `bounds.size` instead.
+    /// Coordinates match [`Self::bounds`] and [`PlatformDisplay::bounds`] for
+    /// the target display: outer frame in display-local coordinates on macOS,
+    /// client area in display-scaled virtual-desktop coordinates on Windows,
+    /// and X screen coordinates including client-side decoration insets on X11
+    /// (best-effort within the current X screen; `display_id` is ignored on X11).
+    ///
+    /// Ignored while the window is fullscreen (and while maximized or minimized
+    /// on Windows). Platforms that cannot position top-level windows (such as
+    /// Wayland, web, and iOS) delegate to [`Self::resize`], which may itself be
+    /// a no-op (for example on iOS).
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
         self.platform_window.set_bounds(bounds, display_id);
     }
@@ -9659,9 +9670,21 @@ mod tests {
         });
         assert_eq!(original_uuid, readded_uuid);
 
-        let window = cx.add_window(|_, _| Empty);
         let moved_to = Rc::new(RefCell::new(Vec::new()));
-        let _sub = window
+        let observed_bounds = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let observed_bounds = observed_bounds.clone();
+            move |window, cx| {
+                cx.observe_window_bounds(window, move |_, window, _| {
+                    observed_bounds
+                        .borrow_mut()
+                        .push((window.bounds(), window.viewport_size()));
+                })
+                .detach();
+                Empty
+            }
+        });
+        let _display_sub = window
             .update(cx, {
                 let moved_to = moved_to.clone();
                 move |_, window, _| {
@@ -9685,6 +9708,7 @@ mod tests {
         window
             .update(cx, |_, window, cx| {
                 assert_eq!(window.bounds(), target_bounds);
+                assert_eq!(window.viewport_size(), target_bounds.size);
                 assert_eq!(
                     window.display(cx).map(|display| display.id()),
                     Some(second_id)
@@ -9692,6 +9716,71 @@ mod tests {
             })
             .unwrap();
         assert_eq!(*moved_to.borrow(), vec![Some(second_id)]);
+        assert_eq!(
+            observed_bounds.take(),
+            vec![(target_bounds, target_bounds.size)]
+        );
+
+        // Same-display resize updates viewport_size and notifies bounds observers.
+        let resized_bounds = Bounds::new(point(px(120.), px(80.)), size(px(900.), px(700.)));
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(resized_bounds, None);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.bounds(), resized_bounds);
+                assert_eq!(window.viewport_size(), resized_bounds.size);
+            })
+            .unwrap();
+        assert_eq!(
+            observed_bounds.take(),
+            vec![(resized_bounds, resized_bounds.size)]
+        );
+
+        // Move-only update notifies bounds observers without changing viewport_size.
+        let moved_bounds = Bounds::new(point(px(240.), px(160.)), resized_bounds.size);
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(moved_bounds, None);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.bounds(), moved_bounds);
+                assert_eq!(window.viewport_size(), moved_bounds.size);
+            })
+            .unwrap();
+        assert_eq!(
+            observed_bounds.take(),
+            vec![(moved_bounds, moved_bounds.size)]
+        );
+
+        // Fullscreen windows ignore set_bounds rather than desyncing restore state.
+        window
+            .update(cx, |_, window, _| {
+                window.toggle_fullscreen();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        observed_bounds.borrow_mut().clear();
+        let ignored_bounds = Bounds::new(point(px(10.), px(10.)), size(px(400.), px(300.)));
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(ignored_bounds, None);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.bounds(), moved_bounds);
+                assert_eq!(window.viewport_size(), moved_bounds.size);
+            })
+            .unwrap();
+        assert!(observed_bounds.borrow().is_empty());
 
         // Opening a window targeting a specific display binds it to that display.
         let second_window = cx

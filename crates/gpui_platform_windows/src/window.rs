@@ -90,6 +90,11 @@ pub(crate) struct WindowsWindowState {
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
+    /// Client bounds in destination device pixels requested by `set_bounds`,
+    /// held across the synchronous `SetWindowPos` call so `WM_DPICHANGED`
+    /// applies them with the new DPI's border offsets instead of Windows'
+    /// suggested rectangle.
+    pub(crate) pending_dpi_change_bounds: Cell<Option<Bounds<DevicePixels>>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
@@ -200,6 +205,7 @@ impl WindowsWindowState {
             nc_button_pressed: Cell::new(nc_button_pressed),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
+            pending_dpi_change_bounds: Cell::new(None),
             pending_show: Cell::new(None),
             hwnd,
             draw_coordinator,
@@ -787,18 +793,33 @@ impl PlatformWindow for WindowsWindow {
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
         let this = self.inner.clone();
-        let display = display_id
-            .and_then(WindowsDisplay::new)
-            .unwrap_or_else(|| self.state.display.get());
-        let physical_bounds = restore_bounds(display, bounds);
-        let rect = calculate_window_rect(physical_bounds, &self.state.border_offset);
-
         self.inner
             .executor
             .spawn(async move {
-                if this.destroyed.get() {
+                if this.destroyed.get() || this.state.is_fullscreen() || this.state.is_maximized() {
                     return;
                 }
+                // SAFETY: `this.hwnd` is still live (checked above) and this task runs on the UI thread.
+                if unsafe { IsIconic(this.hwnd) }.as_bool() {
+                    return;
+                }
+                let display = display_id
+                    .and_then(WindowsDisplay::new)
+                    .unwrap_or_else(|| this.state.display.get());
+                let physical_bounds = bounds.to_device_pixels(display.scale_factor());
+                let border_offset = this
+                    .state
+                    .border_offset
+                    .for_dpi(this.hwnd, display.dpi(), this.hide_title_bar)
+                    .log_err();
+                let rect = calculate_window_rect(
+                    physical_bounds,
+                    border_offset.as_ref().unwrap_or(&this.state.border_offset),
+                );
+
+                this.state
+                    .pending_dpi_change_bounds
+                    .set(Some(physical_bounds));
                 // SAFETY: `this.hwnd` is still live (checked above) and this task runs on the UI thread.
                 unsafe {
                     SetWindowPos(
@@ -813,6 +834,7 @@ impl PlatformWindow for WindowsWindow {
                     .context("unable to set window bounds")
                     .log_err();
                 }
+                this.state.pending_dpi_change_bounds.set(None);
             })
             .detach();
     }
@@ -1672,14 +1694,25 @@ impl WindowBorderOffset {
         Ok(this)
     }
 
-    /// Recomputes the frame from the window's current styles at `dpi`.
-    pub(crate) fn update(&self, hwnd: HWND, dpi: u32, hide_title_bar: bool) -> anyhow::Result<()> {
+    /// Computes frame offsets from the window's current styles at `dpi` without mutating `self`.
+    pub(crate) fn for_dpi(
+        &self,
+        hwnd: HWND,
+        dpi: u32,
+        hide_title_bar: bool,
+    ) -> anyhow::Result<Self> {
         let style = WINDOW_STYLE(get_window_long(hwnd, GWL_STYLE) as _);
         let ex_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
         let new = Self::new(style, ex_style, dpi, hide_title_bar)?;
         if hide_title_bar && self.top_offset.get() > 0 {
             new.set_top(visible_frame_thickness(hwnd).unwrap_or(self.top_offset.get()));
         }
+        Ok(new)
+    }
+
+    /// Recomputes the frame from the window's current styles at `dpi`.
+    pub(crate) fn update(&self, hwnd: HWND, dpi: u32, hide_title_bar: bool) -> anyhow::Result<()> {
+        let new = self.for_dpi(hwnd, dpi, hide_title_bar)?;
         self.left_offset.set(new.left_offset.get());
         self.top_offset.set(new.top_offset.get());
         self.width_offset.set(new.width_offset.get());
@@ -1807,7 +1840,10 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     Ok(())
 }
 
-fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBorderOffset) -> RECT {
+pub(crate) fn calculate_window_rect(
+    bounds: Bounds<DevicePixels>,
+    border_offset: &WindowBorderOffset,
+) -> RECT {
     // NOTE:
     // The reason we're not using `AdjustWindowRectEx()` here is
     // that the size reported by this function is incorrect.

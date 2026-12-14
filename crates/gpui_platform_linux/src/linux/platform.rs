@@ -328,11 +328,14 @@ impl LinuxPlatform {
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
+        let foreground_executor = common.borrow().foreground_executor.clone();
         Self {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new(
+                foreground_executor,
+            ))),
             allowed_modes,
             initial_windowing: RefCell::new(None),
             startup_environment: RefCell::new(Some(startup)),
@@ -477,7 +480,9 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new(
+                        self.foreground_executor(),
+                    )));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -549,7 +554,9 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new(
+            self.foreground_executor(),
+        )));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }

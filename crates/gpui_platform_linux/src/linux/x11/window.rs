@@ -1319,26 +1319,49 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
-        let (is_resize, content_size, scale_factor) = {
+        let (did_move, is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
             let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
 
             let is_resize = bounds.size.width != state.bounds.size.width
                 || bounds.size.height != state.bounds.size.height;
+            let previous_origin = state.bounds.origin;
 
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = bounds.size;
-            } else {
-                state.bounds = bounds;
+            // Translate the window's top-left corner into root coordinates so combined
+            // move+resize ConfigureNotify events preserve the real origin even under
+            // reparenting window managers whose raw event coordinates are frame-relative.
+            let root_origin = get_reply(
+                || "X11 TranslateCoordinates failed.",
+                self.xcb
+                    .translate_coordinates(self.x_window, state.x_root_window, 0, 0),
+            )
+            .ok()
+            .map(|reply| {
+                Point::new(
+                    px(reply.dst_x as f32 / state.scale_factor),
+                    px(reply.dst_y as f32 / state.scale_factor),
+                )
+            });
+
+            if let Some(origin) = root_origin {
+                state.bounds.origin = origin;
+            } else if !is_resize {
+                state.bounds.origin = bounds.origin;
             }
+            state.bounds.size = bounds.size;
+
+            let did_move = state.bounds.origin != previous_origin;
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
-            let result = (is_resize, state.content_size(), state.scale_factor);
+            let result = (
+                did_move,
+                is_resize,
+                state.content_size(),
+                state.scale_factor,
+            );
             if let Some(value) = state.last_sync_counter.take() {
                 check_reply(
                     || "X11 sync SetCounter failed.",
@@ -1353,7 +1376,9 @@ impl X11WindowStatePtr {
             fun(content_size, scale_factor)
         }
 
-        if !is_resize && let Some(ref mut fun) = callbacks.moved {
+        if (did_move || !is_resize)
+            && let Some(ref mut fun) = callbacks.moved
+        {
             fun();
         }
 
@@ -1499,29 +1524,31 @@ impl PlatformWindow for X11Window {
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
         let state = self.0.state.borrow();
+        if state.wm_state.fullscreen {
+            return;
+        }
         let bounds = bounds.to_device_pixels(state.scale_factor);
         let x = bounds.origin.x.0;
         let y = bounds.origin.y.0;
         let width = bounds.size.width.0.max(1) as u32;
         let height = bounds.size.height.0.max(1) as u32;
+        drop(state);
 
-        check_reply(
-            || {
-                format!(
-                    "X11 ConfigureWindow failed. x: {}, y: {}, width: {}, height: {}",
-                    x, y, width, height
-                )
-            },
-            self.0.xcb.configure_window(
-                self.0.x_window,
-                &xproto::ConfigureWindowAux::new()
-                    .x(x)
-                    .y(y)
-                    .width(width)
-                    .height(height),
-            ),
-        )
-        .log_err();
+        // Send ConfigureWindow without blocking the foreground thread on a
+        // round-trip reply; ConfigureNotify will deliver the authoritative bounds.
+        if let Err(error) = self.0.xcb.configure_window(
+            self.0.x_window,
+            &xproto::ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(width)
+                .height(height),
+        ) {
+            log::error!(
+                "X11 ConfigureWindow failed. x: {x}, y: {y}, width: {width}, height: {height}: {error}"
+            );
+            return;
+        }
         xcb_flush(&self.0.xcb);
     }
 

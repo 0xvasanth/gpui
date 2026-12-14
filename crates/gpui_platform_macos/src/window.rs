@@ -1579,13 +1579,26 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
-        let this = self.0.lock();
-        let window = this.native_window;
-        let closed = this.closed.clone();
+        let state = self.0.clone();
+        let (window, closed, foreground_executor) = {
+            let this = self.0.lock();
+            (
+                this.native_window,
+                this.closed.clone(),
+                this.foreground_executor.clone(),
+            )
+        };
         let marker = self.1;
-        this.foreground_executor
+        foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || {
+                    {
+                        let this = state.lock();
+                        if this.is_fullscreen() || this.simple_fullscreen_state.is_some() {
+                            return;
+                        }
+                    }
+
                     let target_screen = display_id
                         .and_then(|display_id| {
                             NSScreen::screens(marker).into_iter().find(|screen| {
@@ -1603,15 +1616,19 @@ impl PlatformWindow for MacWindow {
                     // SAFETY: `window` is a live `NSWindow` checked by
                     // `if_window_not_closed` and we are on the main thread.
                     unsafe {
-                        if let Some(screen) = target_screen {
-                            let frame = ns_rect_from_bounds(bounds, screen.frame());
-                            let _: () = msg_send![window, setFrame: frame, display: Bool::YES];
+                        let frame = if let Some(screen) = target_screen {
+                            ns_rect_from_bounds(bounds, screen.frame())
                         } else {
-                            let _: () = msg_send![window, setContentSize: NSSize {
-                                width: bounds.size.width.as_f32() as f64,
-                                height: bounds.size.height.as_f32() as f64,
-                            }];
-                        }
+                            let current = (&*window.cast::<NSWindow>()).frame();
+                            NSRect::new(
+                                current.origin,
+                                NSSize::new(
+                                    bounds.size.width.as_f32() as f64,
+                                    bounds.size.height.as_f32() as f64,
+                                ),
+                            )
+                        };
+                        let _: () = msg_send![window, setFrame: frame, display: Bool::YES];
                     }
                 })
             })
@@ -4527,17 +4544,26 @@ mod tests {
 
     #[test]
     fn ns_rect_bounds_round_trip_across_screen_origins() {
-        let screens = [
-            NSRect::new(NSPoint::new(0., 0.), NSSize::new(1728., 1117.)),
-            NSRect::new(NSPoint::new(1728., 323.), NSSize::new(3008., 1692.)),
-            NSRect::new(NSPoint::new(-2560., -200.), NSSize::new(2560., 1440.)),
-        ];
         let requested = Bounds::new(point(px(120.), px(80.)), size(px(1604.), px(1318.)));
+        let cases = [
+            (
+                NSRect::new(NSPoint::new(0., 0.), NSSize::new(1728., 1117.)),
+                NSRect::new(NSPoint::new(120., -281.), NSSize::new(1604., 1318.)),
+            ),
+            (
+                NSRect::new(NSPoint::new(1728., 323.), NSSize::new(3008., 1692.)),
+                NSRect::new(NSPoint::new(1848., 617.), NSSize::new(1604., 1318.)),
+            ),
+            (
+                NSRect::new(NSPoint::new(-2560., -200.), NSSize::new(2560., 1440.)),
+                NSRect::new(NSPoint::new(-2440., -158.), NSSize::new(1604., 1318.)),
+            ),
+        ];
 
-        for screen_frame in screens {
+        for (screen_frame, expected_frame) in cases {
             let frame = ns_rect_from_bounds(requested, screen_frame);
-            let round_tripped = bounds_from_ns_rect(frame, screen_frame);
-            assert_eq!(round_tripped, requested);
+            assert_eq!(frame, expected_frame);
+            assert_eq!(bounds_from_ns_rect(frame, screen_frame), requested);
         }
     }
 

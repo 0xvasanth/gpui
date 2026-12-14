@@ -11,17 +11,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, Capslock, DispatchEventResult, DisplayId, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+    Bounds, Capslock, DispatchEventResult, DisplayId, ForegroundExecutor, GpuSpecs, HeadlessAtlas,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
+    WindowVisibility,
 };
 
 struct HeadlessWindowState {
     bounds: Bounds<Pixels>,
     /// Held while this window exists, so the platform can tell that headless windows are open.
     _lease: Rc<()>,
+    foreground_executor: ForegroundExecutor,
     input_handler: Option<PlatformInputHandler>,
+    resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    moved_callback: Option<Box<dyn FnMut()>>,
     title: Option<String>,
     is_fullscreen: bool,
 }
@@ -46,14 +50,52 @@ impl raw_window_handle::HasDisplayHandle for HeadlessWindow {
 }
 
 impl HeadlessWindow {
-    pub(crate) fn new(params: WindowParams, lease: Rc<()>) -> Self {
+    pub(crate) fn new(
+        params: WindowParams,
+        lease: Rc<()>,
+        foreground_executor: ForegroundExecutor,
+    ) -> Self {
         Self(Rc::new(RefCell::new(HeadlessWindowState {
             bounds: params.window_bounds.get_bounds(),
             _lease: lease,
+            foreground_executor,
             input_handler: None,
+            resize_callback: None,
+            moved_callback: None,
             title: None,
             is_fullscreen: false,
         })))
+    }
+
+    fn notify_geometry_change(&self, size_changed: bool, origin_changed: bool) {
+        if !size_changed && !origin_changed {
+            return;
+        }
+        let executor = self.0.borrow().foreground_executor.clone();
+        let state = Rc::downgrade(&self.0);
+        executor
+            .spawn(async move {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                if size_changed {
+                    let (size, callback) = {
+                        let mut state = state.borrow_mut();
+                        (state.bounds.size, state.resize_callback.take())
+                    };
+                    if let Some(mut callback) = callback {
+                        callback(size, 1.0);
+                        state.borrow_mut().resize_callback.get_or_insert(callback);
+                    }
+                } else if origin_changed {
+                    let callback = state.borrow_mut().moved_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state.borrow_mut().moved_callback.get_or_insert(callback);
+                    }
+                }
+            })
+            .detach();
     }
 }
 
@@ -75,11 +117,27 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        self.0.borrow_mut().bounds.size = size;
+        let size_changed = {
+            let mut state = self.0.borrow_mut();
+            let changed = state.bounds.size != size;
+            state.bounds.size = size;
+            changed
+        };
+        self.notify_geometry_change(size_changed, false);
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
-        self.0.borrow_mut().bounds = bounds;
+        let (size_changed, origin_changed) = {
+            let mut state = self.0.borrow_mut();
+            if state.is_fullscreen {
+                return;
+            }
+            let size_changed = state.bounds.size != bounds.size;
+            let origin_changed = state.bounds.origin != bounds.origin;
+            state.bounds = bounds;
+            (size_changed, origin_changed)
+        };
+        self.notify_geometry_change(size_changed, origin_changed);
     }
 
     fn scale_factor(&self) -> f32 {
@@ -179,9 +237,13 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_hover_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
 
-    fn on_resize(&self, _callback: Box<dyn FnMut(Size<Pixels>, f32)>) {}
+    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        self.0.borrow_mut().resize_callback = Some(callback);
+    }
 
-    fn on_moved(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.0.borrow_mut().moved_callback = Some(callback);
+    }
 
     fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
 

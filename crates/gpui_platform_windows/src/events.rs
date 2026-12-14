@@ -956,7 +956,23 @@ impl WindowsWindowInner {
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
 
-        if is_maximized {
+        if let Some(requested_client_bounds) = self.state.pending_dpi_change_bounds.take() {
+            let rect = calculate_window_rect(requested_client_bounds, &self.state.border_offset);
+            // SAFETY: `handle` is this window's live HWND and `WM_DPICHANGED` runs on the UI thread.
+            unsafe {
+                SetWindowPos(
+                    handle,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .context("unable to apply requested window bounds after dpi has changed")
+                .log_err();
+            }
+        } else if is_maximized {
             // For a maximized window, Windows suggests its current rect, which has the old
             // DPI's frame. Windows doesn't reliably fix that up: it skips the move when the
             // requested rect equals the current one and the client rect doesn't change, as

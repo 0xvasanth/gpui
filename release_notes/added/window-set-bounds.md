@@ -1,1 +1,1 @@
-gpui: Added `Window::set_bounds` and `PlatformWindow::set_bounds` to move and resize an open window on a target display (falling back to resizing on platforms that do not allow positioning top-level windows).
+gpui: Added `Window::set_bounds` and `PlatformWindow::set_bounds` to move and resize an open window on a target display (delegating to `resize` on platforms that do not allow positioning top-level windows).
