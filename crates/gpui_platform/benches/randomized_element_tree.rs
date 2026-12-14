@@ -1,5 +1,15 @@
 //! Frame cost of seeded element trees, text panels, layout churn and scrolling.
 //!
+//! `Controls` exercises 1k–10k non-virtualized elements, including offscreen
+//! content. `input` measures one event, not necessarily one draw. `deep color`
+//! and `deep size` target the same nested view; `shared` notifies a common
+//! preference read by many views. Compare these to `refresh` on the same seed.
+//! The new groups have separate baselines from the historical path stress cases.
+//!
+//! `WorkspaceTree/update` measures a synthetic control grid with labels, icons,
+//! popup changes and pointer input. The original tree groups deliberately stress
+//! paths. `GPUI_BENCH_SCENE_STATS=1` prints the final scene mix outside timing.
+//!
 //! The `mixed` groups are the general benchmark: each iteration applies a fixed, seeded
 //! sequence of many kinds of change to a freshly built [`RandomizedElementTree`], one per
 //! frame. The other tree groups each measure frames in which exactly one kind of thing
@@ -248,15 +258,9 @@ fn measure_prepared<State>(
 }
 
 fn report_scene_stats(group: &str, input: &str, window: &Window) {
-    if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
-        let scene = window.rendered_scene();
-        eprintln!(
-            "scene stats {group}/{input}: batches={}, paths={}, surfaces={}",
-            scene.batches().count(),
-            scene.paths.len(),
-            scene.surfaces.len(),
-        );
-    }
+    window
+        .rendered_scene()
+        .report_scene_stats(format_args!("{group}/{input}"));
 }
 
 thread_local! {
@@ -811,6 +815,231 @@ fn measure_mixed(
 fn mixed(family: &TreeFamily, mut rng: StdRng, cx: &mut BenchAppContext) {
     let input = family.sample(&mut rng);
     measure_mixed(family, &input, false, cx);
+}
+
+// Read the existing profiler journal outside Criterion's timed loop. Don't
+// instrument Window::draw or the per-view paint path to validate a workload.
+fn check_frames(mut collector: gpui::FrameTimingCollector, redraw: bool) {
+    let events = collector.collect_unseen();
+    // Present-only animation ticks do not produce FrameEvent::Present.
+    if redraw {
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, gpui::FrameEvent::Present(_))),
+            "no presentation"
+        );
+    }
+    assert_eq!(
+        events
+            .iter()
+            .any(|event| matches!(event, gpui::FrameEvent::Draw(_))),
+        redraw,
+        "unexpected draw activity"
+    );
+}
+
+fn controls(
+    count: usize,
+    mut rng: StdRng,
+    cx: &mut BenchAppContext,
+    scenario: &str,
+    mut update: impl FnMut(&Entity<RandomizedElementTree>, usize, &mut Window, &mut gpui::App),
+) {
+    let config = RandomizedElementTreeConfig::controls(rng.random(), count).with_cached_views(true);
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    let root = window.update(|window, cx| {
+        window.replace_root(cx, |_, cx| {
+            RandomizedElementTree::new_with_config(config, cx)
+        })
+    });
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    window.update(|window, _| {
+        let counts = window.rendered_scene().primitive_counts();
+        assert!(
+            counts.quads > 50
+                && counts.paths > 0
+                && counts.polychrome_sprites > 0
+                && counts.monochrome_sprites + counts.subpixel_sprites > 100,
+            "missing visible content for {config:?}: {counts:?}"
+        );
+    });
+    let frames = gpui::FrameTimingCollector::new();
+    let mut step = 0;
+    // Dispatch outside root.update: key dispatch can synchronously draw a dirty window.
+    window.bench_window(|window| {
+        window.update(|window, cx| update(&root, step, window, cx));
+        step += 1;
+    });
+    check_frames(frames, true);
+    window.update(|window, _| {
+        window
+            .rendered_scene()
+            .report_scene_stats(format_args!("Controls/{scenario}/{count}"));
+        window.remove_window();
+    });
+}
+
+const CONTROL_COUNTS: [usize; 3] = [1_000, 3_000, 10_000];
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/input", fps = 120)]
+fn controls_input(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(
+        *count,
+        rng,
+        cx,
+        "input",
+        RandomizedElementTree::control_update,
+    );
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/deep color", fps = 120)]
+fn controls_color(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "deep color", |root, _, _, cx| {
+        root.update(cx, |tree, cx| tree.alternate_element_color(1, cx));
+    });
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/deep size", fps = 120)]
+fn controls_size(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "deep size", |root, _, _, cx| {
+        root.update(cx, |tree, cx| tree.resize_control(cx));
+    });
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/shared", fps = 120)]
+fn controls_shared(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "shared", |root, _, _, cx| {
+        root.update(cx, |tree, cx| tree.toggle_shared_style(cx));
+    });
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/refresh", fps = 120)]
+fn controls_refresh(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "refresh", |_, _, window, _| {
+        window.refresh()
+    });
+}
+
+struct SpinnerPane {
+    controls: Entity<RandomizedElementTree>,
+    count: usize,
+}
+
+impl Render for SpinnerPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        const SPINNER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 1-6 6" stroke="black" stroke-width="2" fill="none"/></svg>"#;
+        gpui::div()
+            .flex()
+            .flex_col()
+            .child(gpui::div().flex().children((0..self.count).map(|_| {
+                gpui::svg()
+                    .data(SPINNER)
+                    .size(gpui::px(16.))
+                    .text_color(gpui::rgb(0xffffff))
+                    .with_timed_transformation(gpui::TimedTransformation::rotation(
+                        Duration::from_secs(1),
+                        gpui::Transformation::default(),
+                    ))
+            })))
+            .child(self.controls.clone())
+    }
+}
+
+fn spinner_frames(count: usize, redraw: bool, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.update(|window, cx| {
+        window.replace_root(cx, |_, cx| {
+            let controls = cx.new(|cx| {
+                RandomizedElementTree::new_with_config(
+                    RandomizedElementTreeConfig::controls(0, 1000),
+                    cx,
+                )
+            });
+            SpinnerPane { controls, count }
+        })
+    });
+    window.run_until_idle();
+    let before = window.update(|window, _| {
+        assert_eq!(
+            window
+                .rendered_scene()
+                .monochrome_sprites
+                .iter()
+                .filter(|sprite| sprite.animation != gpui::SpriteAnimationId::NONE)
+                .count(),
+            count
+        );
+        spinner_pose(window)
+    });
+    let frames = gpui::FrameTimingCollector::new();
+    window.bench_window(|window| {
+        if redraw {
+            window.update(|window, _| window.refresh());
+        }
+    });
+    check_frames(frames, redraw);
+    window.update(|window, _| {
+        assert_ne!(before, spinner_pose(window), "spinner did not advance");
+        window.remove_window();
+    });
+}
+
+fn spinner_pose(window: &Window) -> gpui::TransformationMatrix {
+    window
+        .rendered_scene()
+        .monochrome_sprites
+        .iter()
+        .find(|sprite| sprite.animation != gpui::SpriteAnimationId::NONE)
+        .expect("spinner must be visible")
+        .transformation
+}
+
+#[gpui::bench(inputs = [1usize, 8, 32], input_name = "spinners", group = "Controls/present", fps = 120)]
+fn spinner_present(count: &usize, cx: &mut BenchAppContext) {
+    spinner_frames(*count, false, cx);
+}
+
+#[gpui::bench(inputs = [1usize, 8, 32], input_name = "spinners", group = "Controls/redraw", fps = 120)]
+fn spinner_redraw(count: &usize, cx: &mut BenchAppContext) {
+    spinner_frames(*count, true, cx);
+}
+
+/// A warm, text-heavy workspace under a stream of edits, popup changes and
+/// pointer moves. Unlike the path stress groups, scale the number of controls
+/// while keeping the viewport fixed. One iteration is one change.
+#[gpui::bench(inputs = [64usize, 256, 1024], input_name = "controls", iterations = 2, group = "WorkspaceTree/update", fps = 120)]
+fn workspace_updates(count: &usize, mut rng: StdRng, cx: &mut BenchAppContext) {
+    let input = TreeInput {
+        family: match *count {
+            64 => "workspace-64",
+            256 => "workspace-256",
+            1024 => "workspace-1024",
+            _ => unreachable!(),
+        },
+        config: RandomizedElementTreeConfig::workspace(rng.random(), *count),
+    };
+    measure_prepared(
+        "workspace update",
+        &input,
+        cx,
+        |_, window| {
+            let counts = window.rendered_scene().primitive_counts();
+            assert!(
+                counts.quads > 1
+                    && counts.monochrome_sprites + counts.subpixel_sprites > *count / 4,
+                "expected a populated workspace with real text: {counts:?}"
+            );
+            0usize
+        },
+        |step, tree, window, cx| {
+            tree.workspace_update(*step, window, cx);
+            *step += 1;
+        },
+    );
 }
 
 /// The same tree with every entity boundary wrapped in a definite-size `.cached()` view,
@@ -1610,6 +1839,14 @@ gpui::bench_group!(
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
     targets = full_refresh,
+    controls_input,
+    controls_color,
+    controls_size,
+    controls_shared,
+    controls_refresh,
+    spinner_present,
+    spinner_redraw,
+    workspace_updates,
     cached_full_refresh,
     cached_element_style,
     cached_leaf_bounds,
