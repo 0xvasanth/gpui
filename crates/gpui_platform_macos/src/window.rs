@@ -1599,19 +1599,27 @@ impl PlatformWindow for MacWindow {
                         }
                     }
 
-                    let target_screen = display_id
-                        .and_then(|display_id| {
-                            NSScreen::screens(marker).into_iter().find(|screen| {
-                                display_id_for_screen(Retained::as_ptr(screen).cast_mut().cast())
+                    let target_screen = match display_id {
+                        Some(display_id) => {
+                            let Some(screen) =
+                                NSScreen::screens(marker).into_iter().find(|screen| {
+                                    display_id_for_screen(
+                                        Retained::as_ptr(screen).cast_mut().cast(),
+                                    )
                                     .is_some_and(|id| DisplayId::new(id as u64) == display_id)
-                            })
-                        })
-                        .or_else(|| {
+                                })
+                            else {
+                                return;
+                            };
+                            Some(screen)
+                        }
+                        None => {
                             // SAFETY: `window` is a live `NSWindow` checked by
                             // `if_window_not_closed` and we are on the main thread.
                             unsafe { (&*window.cast::<NSWindow>()).screen() }
-                        })
-                        .or_else(|| NSScreen::mainScreen(marker));
+                                .or_else(|| NSScreen::mainScreen(marker))
+                        }
+                    };
 
                     // SAFETY: `window` is a live `NSWindow` checked by
                     // `if_window_not_closed` and we are on the main thread.

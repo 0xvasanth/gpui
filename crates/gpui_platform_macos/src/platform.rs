@@ -1376,11 +1376,12 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
 }
 
 /// `observer` must declare `onScreenParametersChange:` with the notification-handler
-/// signature and outlive its registration on `center` (for the app delegate, the process lifetime).
+/// signature and remain alive until removed from `center` (for the app delegate,
+/// the process lifetime).
 fn register_screen_wake_observer(center: &NSNotificationCenter, observer: &AnyObject) {
-    // SAFETY: `observer` declares `onScreenParametersChange:` matching the
-    // `NSNotificationCenter` observer signature, and the app delegate lives for
-    // the process lifetime.
+    // SAFETY: Caller guarantees `observer` declares `onScreenParametersChange:`
+    // matching `NSNotificationCenter`'s observer signature and stays valid
+    // until unregistered (for the app delegate, the process lifetime).
     unsafe {
         center.addObserver_selector_name_object(
             observer,

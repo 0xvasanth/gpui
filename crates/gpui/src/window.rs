@@ -3641,10 +3641,13 @@ impl Window {
     /// and X screen coordinates including client-side decoration insets on X11
     /// (best-effort within the current X screen; `display_id` is ignored on X11).
     ///
-    /// Ignored while the window is fullscreen (and while maximized or minimized
-    /// on Windows). Platforms that cannot position top-level windows (such as
-    /// Wayland, web, and iOS) delegate to [`Self::resize`], which may itself be
-    /// a no-op (for example on iOS).
+    /// Bounds updates are asynchronous on native desktop backends and subject
+    /// to platform and window-manager constraints. Ignored when an explicit
+    /// `Some(display_id)` is not currently connected, or while the window is
+    /// fullscreen (and while maximized or minimized on Windows, or maximized on
+    /// X11). Platforms that cannot position top-level windows (such as Wayland,
+    /// web, and iOS) delegate to [`Self::resize`] when not fullscreen, which
+    /// may itself be a no-op (for example on iOS).
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
         self.platform_window.set_bounds(bounds, display_id);
     }
@@ -9759,6 +9762,26 @@ mod tests {
             vec![(moved_bounds, moved_bounds.size)]
         );
 
+        // Explicit disconnected display ID is a no-op.
+        let missing_display_bounds = Bounds::new(point(px(15.), px(25.)), size(px(500.), px(400.)));
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(missing_display_bounds, Some(DisplayId::new(999)));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(window.bounds(), moved_bounds);
+                assert_eq!(window.viewport_size(), moved_bounds.size);
+                assert_eq!(
+                    window.display(cx).map(|display| display.id()),
+                    Some(second_id)
+                );
+            })
+            .unwrap();
+        assert!(observed_bounds.borrow().is_empty());
+
         // Fullscreen windows ignore set_bounds rather than desyncing restore state.
         window
             .update(cx, |_, window, _| {
@@ -9803,6 +9826,151 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn test_default_platform_window_set_bounds_skips_fullscreen() {
+        use crate::{
+            Bounds, Capslock, DispatchEventResult, DisplayId, HeadlessAtlas, Modifiers, Pixels,
+            PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+            Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
+            WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowVisibility, point,
+            px, size,
+        };
+        use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
+
+        struct DefaultSetBoundsWindow {
+            bounds: Bounds<Pixels>,
+            is_fullscreen: bool,
+            resize_calls: usize,
+        }
+
+        impl HasWindowHandle for DefaultSetBoundsWindow {
+            fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, HandleError> {
+                Err(HandleError::NotSupported)
+            }
+        }
+
+        impl HasDisplayHandle for DefaultSetBoundsWindow {
+            fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, HandleError> {
+                Err(HandleError::NotSupported)
+            }
+        }
+
+        impl PlatformWindow for DefaultSetBoundsWindow {
+            fn bounds(&self) -> Bounds<Pixels> {
+                self.bounds
+            }
+            fn is_maximized(&self) -> bool {
+                false
+            }
+            fn window_bounds(&self) -> WindowBounds {
+                WindowBounds::Windowed(self.bounds)
+            }
+            fn content_size(&self) -> Size<Pixels> {
+                self.bounds.size
+            }
+            fn resize(&mut self, size: Size<Pixels>) {
+                self.resize_calls += 1;
+                self.bounds.size = size;
+            }
+            fn scale_factor(&self) -> f32 {
+                1.0
+            }
+            fn appearance(&self) -> WindowAppearance {
+                WindowAppearance::Light
+            }
+            fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+                None
+            }
+            fn mouse_position(&self) -> Point<Pixels> {
+                Point::default()
+            }
+            fn modifiers(&self) -> Modifiers {
+                Modifiers::default()
+            }
+            fn capslock(&self) -> Capslock {
+                Capslock::default()
+            }
+            fn set_input_handler(&mut self, _: PlatformInputHandler) {}
+            fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+                None
+            }
+            fn prompt(
+                &self,
+                _: PromptLevel,
+                _: &str,
+                _: Option<&str>,
+                _: &[PromptButton],
+            ) -> Option<futures::channel::oneshot::Receiver<usize>> {
+                None
+            }
+            fn activate(&self) {}
+            fn is_active(&self) -> bool {
+                false
+            }
+            fn visibility(&self) -> WindowVisibility {
+                WindowVisibility::Hidden
+            }
+            fn is_hovered(&self) -> bool {
+                false
+            }
+            fn background_appearance(&self) -> WindowBackgroundAppearance {
+                WindowBackgroundAppearance::Opaque
+            }
+            fn set_title(&mut self, _: &str) {}
+            fn set_background_appearance(&self, _: WindowBackgroundAppearance) {}
+            fn minimize(&self) {}
+            fn zoom(&self) {}
+            fn toggle_fullscreen(&self) {}
+            fn is_fullscreen(&self) -> bool {
+                self.is_fullscreen
+            }
+            fn on_request_frame(&self, _: Box<dyn FnMut(RequestFrameOptions)>) {}
+            fn on_input(&self, _: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
+            fn on_active_status_change(&self, _: Box<dyn FnMut(bool)>) {}
+            fn on_visibility_change(&self, _: Box<dyn FnMut(WindowVisibility)>) {}
+            fn on_hover_status_change(&self, _: Box<dyn FnMut(bool)>) {}
+            fn on_resize(&self, _: Box<dyn FnMut(Size<Pixels>, f32)>) {}
+            fn on_moved(&self, _: Box<dyn FnMut()>) {}
+            fn on_display_changed(&self, _: Box<dyn FnMut()>) {}
+            fn on_should_close(&self, _: Box<dyn FnMut() -> bool>) {}
+            fn on_hit_test_window_control(&self, _: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+            }
+            fn on_close(&self, _: Box<dyn FnOnce()>) {}
+            fn on_appearance_changed(&self, _: Box<dyn FnMut()>) {}
+            fn draw(&self, _: &Scene) {}
+            fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+                Arc::new(HeadlessAtlas::default())
+            }
+            fn is_subpixel_rendering_supported(&self) -> bool {
+                false
+            }
+            fn update_ime_position(&self, _: Bounds<Pixels>) {}
+            fn gpu_specs(&self) -> Option<crate::GpuSpecs> {
+                None
+            }
+        }
+
+        let initial = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        let mut window = DefaultSetBoundsWindow {
+            bounds: initial,
+            is_fullscreen: false,
+            resize_calls: 0,
+        };
+
+        let resized = Bounds::new(point(px(40.), px(60.)), size(px(1024.), px(768.)));
+        window.set_bounds(resized, Some(DisplayId::new(2)));
+        assert_eq!(window.resize_calls, 1);
+        assert_eq!(window.bounds.size, resized.size);
+
+        window.is_fullscreen = true;
+        window.set_bounds(
+            Bounds::new(point(px(10.), px(10.)), size(px(400.), px(300.))),
+            None,
+        );
+        assert_eq!(window.resize_calls, 1);
+        assert_eq!(window.bounds.size, resized.size);
     }
 
     #[gpui::test]

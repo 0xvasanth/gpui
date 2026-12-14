@@ -458,18 +458,25 @@ impl PlatformWindow for TestWindow {
             if lock.is_fullscreen {
                 return;
             }
+            let platform = lock.platform.upgrade();
+            let target_display = if let Some(display_id) = display_id {
+                let Some(display) = platform.as_ref().and_then(|platform| {
+                    platform
+                        .displays()
+                        .into_iter()
+                        .find(|display| display.id() == display_id)
+                }) else {
+                    return;
+                };
+                Some(display)
+            } else {
+                None
+            };
             let size_changed = lock.bounds.size != bounds.size;
             let origin_changed = lock.bounds.origin != bounds.origin;
             lock.bounds = bounds;
-            let platform = lock.platform.upgrade();
-            let display_changed = if let Some(display_id) = display_id
-                && let Some(platform) = platform.as_ref()
-                && let Some(display) = platform
-                    .displays()
-                    .into_iter()
-                    .find(|display| display.id() == display_id)
-            {
-                let changed = lock.display.id() != display_id;
+            let display_changed = if let Some(display) = target_display {
+                let changed = lock.display.id() != display.id();
                 lock.display = display;
                 changed
             } else {

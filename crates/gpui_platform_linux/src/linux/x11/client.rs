@@ -1059,8 +1059,9 @@ impl X11Client {
                     },
                 };
                 let window = self.get_window(event.window)?;
+                let is_synthetic = (event.response_type & 0x80) != 0;
                 window
-                    .set_bounds(bounds)
+                    .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
             }

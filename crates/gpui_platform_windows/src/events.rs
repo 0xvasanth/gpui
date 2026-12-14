@@ -936,7 +936,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_dpi_changed_msg(
-        &self,
+        self: &Rc<Self>,
         handle: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -967,7 +967,7 @@ impl WindowsWindowInner {
                     rect.top,
                     rect.right - rect.left,
                     rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 )
                 .context("unable to apply requested window bounds after dpi has changed")
                 .log_err();
@@ -1025,8 +1025,28 @@ impl WindowsWindowInner {
         unsafe { GetClientRect(handle, &mut client) }.log_err();
         let device_size = size(DevicePixels(client.right), DevicePixels(client.bottom));
         self.handle_size_change(device_size, new_scale_factor, true);
+        self.reconcile_display(handle);
 
         Some(0)
+    }
+
+    pub(crate) fn reconcile_display(self: &Rc<Self>, handle: HWND) {
+        // SAFETY: `handle` is this window's live HWND on the UI thread.
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+        if monitor.is_invalid() {
+            return;
+        }
+        let Some(new_display) =
+            WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor))
+        else {
+            return;
+        };
+        let current = self.state.display.get();
+        if current.handle != monitor {
+            self.set_display(new_display);
+        } else if current.scale_factor() != new_display.scale_factor() {
+            self.state.display.set(new_display);
+        }
     }
 
     fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {

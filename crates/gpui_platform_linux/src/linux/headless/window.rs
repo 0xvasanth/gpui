@@ -272,3 +272,87 @@ impl PlatformWindow for HeadlessWindow {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestDispatcher, WindowKind, point, px, size};
+    use std::cell::Cell;
+
+    fn test_window(dispatcher: &TestDispatcher) -> HeadlessWindow {
+        let executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let params = WindowParams {
+            window_bounds: WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(800.), px(600.)),
+            )),
+            titlebar: None,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            app_owns_titlebar_drag: false,
+            is_resizable: true,
+            is_minimizable: true,
+            focus: false,
+            show: false,
+            icon: None,
+            display_id: None,
+            app_id: None,
+            window_min_size: None,
+        };
+        HeadlessWindow::new(params, Rc::new(()), executor)
+    }
+
+    #[test]
+    fn headless_set_bounds_defers_callbacks_skips_fullscreen_and_handles_drop() {
+        let dispatcher = TestDispatcher::new(0);
+        let mut window = test_window(&dispatcher);
+
+        let resized = Rc::new(RefCell::new(Vec::new()));
+        let moved = Rc::new(Cell::new(0usize));
+        window.on_resize(Box::new({
+            let resized = resized.clone();
+            move |size, scale| resized.borrow_mut().push((size, scale))
+        }));
+        window.on_moved(Box::new({
+            let moved = moved.clone();
+            move || moved.set(moved.get() + 1)
+        }));
+
+        // Resize + move delivers resize once asynchronously.
+        let target = Bounds::new(point(px(100.), px(50.)), size(px(1024.), px(768.)));
+        window.set_bounds(target, None);
+        assert_eq!(window.bounds(), target);
+        assert!(resized.borrow().is_empty());
+        dispatcher.run_until_parked();
+        assert_eq!(resized.take(), vec![(target.size, 1.0)]);
+        assert_eq!(moved.get(), 0);
+
+        // Move-only delivers moved once asynchronously.
+        let moved_bounds = Bounds::new(point(px(200.), px(120.)), target.size);
+        window.set_bounds(moved_bounds, None);
+        dispatcher.run_until_parked();
+        assert!(resized.borrow().is_empty());
+        assert_eq!(moved.get(), 1);
+
+        // Fullscreen ignores set_bounds.
+        window.toggle_fullscreen();
+        window.set_bounds(
+            Bounds::new(point(px(10.), px(10.)), size(px(300.), px(200.))),
+            None,
+        );
+        dispatcher.run_until_parked();
+        assert_eq!(window.bounds(), moved_bounds);
+        assert!(resized.borrow().is_empty());
+        assert_eq!(moved.get(), 1);
+
+        // Dropping before the deferred callback runs is a no-op.
+        window.toggle_fullscreen();
+        window.set_bounds(
+            Bounds::new(point(px(20.), px(30.)), size(px(640.), px(480.))),
+            None,
+        );
+        drop(window);
+        dispatcher.run_until_parked();
+        assert!(resized.borrow().is_empty());
+    }
+}
