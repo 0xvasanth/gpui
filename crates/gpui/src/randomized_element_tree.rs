@@ -1,4 +1,12 @@
 //! A seeded, mutable element tree for benchmarks and tests of GPUI rendering.
+//!
+//! `ITERATIONS=100 cargo test -p gpui --lib match_forced_refresh -- --skip workspace --skip controls`
+//! exercises small histories without a GPU. The reference always refreshes and clears
+//! layout; the candidate draws only when dirty. Use `--ignored` for the known-broken
+//! cached-view combinations and workspace invalidation, and `SEED` to replay a failure.
+//! The workspace benchmark and its test use the same seeded model and event stream.
+//! Scene equality isn't pixel equality: the test platform doesn't rasterize glyphs,
+//! and tile allocation IDs are not comparable across windows.
 use crate::{
     AlignContent, AlignItems, AlignSelf, AnimationExt as _, AnyElement, App, AppContext as _,
     AvailableSpace, Bounds, Context, Element, ElementId, Entity, GlobalElementId, HighlightStyle,
@@ -58,6 +66,21 @@ impl RandomizedElementTreeTopology {
     }
 }
 
+/// Workload profile, independent of the RNG used for topology and mutations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreePaint {
+    /// Original path stress test: six overlapping fills and strokes per element.
+    PathStress,
+    /// Same layout as path stress, without binning any paths.
+    Pathless,
+    /// Small differential tests: sample both fill and stroke without flooding the scene.
+    Oracle,
+    /// Text-heavy UI: frequent labels, occasional decoration, rare vector paths.
+    Workspace,
+    /// Nested application controls in a scrollable, non-virtualized pane.
+    Controls,
+}
+
 /// Configuration for a reproducible randomized element-tree workload.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RandomizedElementTreeConfig {
@@ -68,11 +91,42 @@ pub struct RandomizedElementTreeConfig {
     handler_density: f64,
     animation_density: f64,
     cached_views: bool,
+    deferred_views: bool,
     hover_styles: bool,
-    paths: bool,
+    paint: TreePaint,
 }
 
 impl RandomizedElementTreeConfig {
+    /// Generate the same application templates for short tests and large workloads.
+    pub fn controls(seed: u64, element_count: usize) -> Self {
+        Self::new(seed, element_count)
+            .with_topology(RandomizedElementTreeTopology::Mixed)
+            .with_entity_density(0.25)
+            .with_handler_density(0.2)
+            .with_hover_styles(true)
+            .with_paint(TreePaint::Controls)
+    }
+
+    /// A small tree with the same layout, style and entity machinery as the large workloads.
+    pub fn oracle(seed: u64) -> Self {
+        Self::new(seed, 16)
+            .with_paint(TreePaint::Oracle)
+            .with_deferred_views(true)
+            .with_entity_density(0.6)
+            .with_handler_density(0.3)
+            .with_hover_styles(true)
+    }
+
+    /// A seeded workspace-sized stress case with a fixed viewport and wrapping rows.
+    pub fn workspace(seed: u64, element_count: usize) -> Self {
+        Self::new(seed, element_count)
+            .with_topology(RandomizedElementTreeTopology::Wide)
+            .with_entity_density(0.25)
+            .with_handler_density(0.35)
+            .with_hover_styles(true)
+            .with_paint(TreePaint::Workspace)
+    }
+
     /// Creates an element-only workload whose topology is selected by `seed`.
     pub fn new(seed: u64, element_count: usize) -> Self {
         Self {
@@ -83,14 +137,21 @@ impl RandomizedElementTreeConfig {
             handler_density: 0.0,
             animation_density: 0.0,
             cached_views: false,
+            deferred_views: false,
             hover_styles: false,
-            paths: true,
+            paint: TreePaint::PathStress,
         }
     }
 
     /// Use definite-size cached entity boundaries in this separate workload variant.
     pub fn with_cached_views(mut self, cached: bool) -> Self {
         self.cached_views = cached;
+        self
+    }
+
+    /// Allow a popup to defer a child entity along with its own label.
+    pub fn with_deferred_views(mut self, enabled: bool) -> Self {
+        self.deferred_views = enabled;
         self
     }
 
@@ -111,8 +172,17 @@ impl RandomizedElementTreeConfig {
     /// Whether elements paint vector paths. Path tessellation dominates the cost of
     /// frames that draw them, so turning them off isolates layout and the rest of the
     /// frame; elements keep the canvas that would have painted them, so layout is the same.
-    pub fn with_paths(mut self, paths: bool) -> Self {
-        self.paths = paths;
+    pub fn with_paths(self, paths: bool) -> Self {
+        self.with_paint(if paths {
+            TreePaint::PathStress
+        } else {
+            TreePaint::Pathless
+        })
+    }
+
+    /// Selects a workload without changing the sequence of random choices.
+    pub fn with_paint(mut self, paint: TreePaint) -> Self {
+        self.paint = paint;
         self
     }
 
@@ -629,6 +699,7 @@ pub struct RecoloredChildren {
 
 /// A persistent root view for randomized GPUI element-tree tests and benchmarks.
 pub struct RandomizedElementTree {
+    shared_style: Option<Entity<bool>>,
     snapshot: Rc<RefCell<RandomizedElementTreeSnapshot>>,
     entities: Rc<RefCell<RandomizedElementEntities>>,
     scroll_handles: Rc<RefCell<FxHashMap<u64, crate::ScrollHandle>>>,
@@ -640,6 +711,137 @@ pub struct RandomizedElementTree {
 }
 
 impl RandomizedElementTree {
+    /// Flip a shared preference observed by every control entity. The real
+    /// observer callbacks, rather than the benchmark, fan out the notifications.
+    pub fn toggle_shared_style(&self, cx: &mut Context<Self>) {
+        self.shared_style
+            .as_ref()
+            .expect("controls profile")
+            .update(cx, |value, cx| {
+                *value = !*value;
+                cx.notify();
+            });
+    }
+
+    /// Resize the first deep view without searching the tree during measurement.
+    pub fn resize_control(&mut self, cx: &mut Context<Self>) {
+        let mut model = self.snapshot.borrow_mut();
+        let RandomizedElementTreeSnapshot {
+            children,
+            paths_by_element_id,
+            ..
+        } = &mut *model;
+        let node = node_at_path_mut(children, &paths_by_element_id[&1]).unwrap();
+        node.style.width = if node.style.width == 154. { 180. } else { 154. };
+        drop(model);
+        self.notify_owner(Some(1), cx);
+    }
+
+    /// Explicit input history shared by the benchmark and the oracle. Keep
+    /// coordinates independent of the output being checked.
+    pub fn control_update(root: &Entity<Self>, step: usize, window: &mut Window, cx: &mut App) {
+        use crate::{MouseButton, PlatformInput};
+        let source = point(px(56.), px(16.));
+        let target = point(px(222.), px(16.));
+        let input = match step % 12 {
+            0 => {
+                root.update(cx, |tree, cx| tree.alternate_element_color(1, cx));
+                return;
+            }
+            1 => PlatformInput::MouseMove(crate::MouseMoveEvent {
+                position: source,
+                ..Default::default()
+            }),
+            2 => PlatformInput::MouseDown(crate::MouseDownEvent {
+                button: MouseButton::Left,
+                click_count: 1,
+                position: source,
+                ..Default::default()
+            }),
+            3 | 4 => PlatformInput::MouseMove(crate::MouseMoveEvent {
+                position: if step % 12 == 3 {
+                    point(px(90.), px(16.))
+                } else {
+                    target
+                },
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            5 => PlatformInput::MouseUp(crate::MouseUpEvent {
+                button: MouseButton::Left,
+                click_count: 1,
+                position: target,
+                ..Default::default()
+            }),
+            6 => {
+                let entity = root.read(cx).entities.borrow()[&1].clone();
+                let focus = entity.read(cx).focus.clone().unwrap();
+                focus.focus(window, cx);
+                return;
+            }
+            7 => PlatformInput::KeyDown(crate::KeyDownEvent {
+                keystroke: crate::Keystroke::parse("tab").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            8 | 10 => PlatformInput::Scroll(crate::ScrollEvent {
+                position: target,
+                delta: crate::ScrollDelta::Pixels(point(
+                    px(0.),
+                    px(if step % 12 == 8 { -72. } else { 72. }),
+                )),
+                ..Default::default()
+            }),
+            9 => {
+                root.update(cx, |tree, cx| tree.resize_control(cx));
+                return;
+            }
+            _ => PlatformInput::MouseMove(crate::MouseMoveEvent {
+                position: point(px(1150.), px(740.)),
+                ..Default::default()
+            }),
+        };
+        window.dispatch_event(input, cx);
+    }
+
+    /// One step of the workspace benchmark, also replayed by the forced-refresh
+    /// test. Start with a visible edit rather than a potentially inert mouse move.
+    pub fn workspace_update(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use RandomizedElementTreeMutationKind::*;
+        match step % 8 {
+            0 => {
+                self.apply_mutation(RootColor, cx);
+            }
+            2 | 6 => {
+                // Move across the first few rows. Use model coordinates so a
+                // stale frame cannot change which event the next frame sees.
+                let target = step / 4;
+                window.dispatch_event(
+                    crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
+                        position: point(
+                            px(50. + (target % 5) as f32 * 128.),
+                            px(30. + (target / 5 % 4) as f32 * 28.),
+                        ),
+                        modifiers: crate::Modifiers::default(),
+                        pressed_button: None,
+                    }),
+                    cx,
+                );
+            }
+            index => {
+                self.apply_mutation(
+                    match index {
+                        1 | 5 => ChildText,
+                        3 => ChildPopup,
+                        4 => ChildBounds,
+                        _ => ChildTextStyle,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Generates a tree with `element_count` descendants and a mutation stream from `seed`.
     ///
     /// Different seeds deliberately produce wide, deep, mixed, and narrow initial topologies.
@@ -659,32 +861,57 @@ impl RandomizedElementTree {
         let mut children = Vec::new();
         let mut deepest_path = Vec::new();
 
-        for element_index in 0..config.element_count {
-            let mut parent_path = match config.topology {
-                RandomizedElementTreeTopology::Wide => Vec::new(),
-                RandomizedElementTreeTopology::Deep => deepest_path.clone(),
-                RandomizedElementTreeTopology::Mixed => random_parent_path(&children, &mut rng),
-                RandomizedElementTreeTopology::Narrow => {
-                    if rng.random_bool(0.8) {
-                        deepest_path.clone()
-                    } else {
-                        Vec::new()
+        if config.paint == TreePaint::Controls {
+            children = control_groups(&config, &mut rng);
+        } else {
+            for element_index in 0..config.element_count {
+                let mut parent_path = match config.topology {
+                    RandomizedElementTreeTopology::Wide => Vec::new(),
+                    RandomizedElementTreeTopology::Deep => deepest_path.clone(),
+                    RandomizedElementTreeTopology::Mixed => random_parent_path(&children, &mut rng),
+                    RandomizedElementTreeTopology::Narrow => {
+                        if rng.random_bool(0.8) {
+                            deepest_path.clone()
+                        } else {
+                            Vec::new()
+                        }
                     }
-                }
-            };
-            let node = RandomizedElementNode::random(element_index as u64, &config, &mut rng);
-            let (_, inserted_path) = insert_node(&mut children, &mut parent_path, node);
-            deepest_path = inserted_path;
+                };
+                let node = RandomizedElementNode::random(element_index as u64, &config, &mut rng);
+                let (_, inserted_path) = insert_node(&mut children, &mut parent_path, node);
+                deepest_path = inserted_path;
+            }
         }
 
+        let mut root = RandomizedElementStyle::random_root(&mut rng);
+        if config.paint == TreePaint::Controls {
+            root.vertical = true;
+            root.wrap = false;
+            root.padding = 0.;
+            root.border_width = 0.;
+            root.gap = 0.;
+            root.width = 1100.;
+            root.height = 720.;
+            root.opacity = 1.;
+            root.background = crate::rgb(0x202328).into();
+        }
+        if config.paint == TreePaint::Workspace {
+            root.wrap = true;
+            root.vertical = false;
+            root.gap = 2.;
+            root.width = 1200.;
+            root.height = 800.;
+            root.clipped = true;
+        }
         let mut snapshot = RandomizedElementTreeSnapshot {
-            root: RandomizedElementStyle::random_root(&mut rng),
+            root,
             children,
             next_element_id: config.element_count as u64,
             render_options: RenderOptions {
                 cached_views: config.cached_views,
+                deferred_views: config.deferred_views,
                 hover_styles: config.hover_styles,
-                paths: config.paths,
+                paint: config.paint,
                 id_generation: 0,
                 root_scope: 0,
             },
@@ -693,6 +920,7 @@ impl RandomizedElementTree {
         snapshot.rebuild_element_paths();
 
         Self {
+            shared_style: None,
             snapshot: Rc::new(RefCell::new(snapshot)),
             entities: Rc::new(RefCell::new(FxHashMap::default())),
             scroll_handles: Rc::default(),
@@ -707,6 +935,7 @@ impl RandomizedElementTree {
     /// Reconstructs a tree from renderable state captured by [`Self::snapshot`].
     pub fn from_snapshot(snapshot: RandomizedElementTreeSnapshot) -> Self {
         Self {
+            shared_style: None,
             config: RandomizedElementTreeConfig::new(0, snapshot.descendant_count()),
             snapshot: Rc::new(RefCell::new(snapshot)),
             entities: Rc::new(RefCell::new(FxHashMap::default())),
@@ -1219,6 +1448,10 @@ impl RandomizedElementTree {
     }
 
     fn synchronize_entities(&mut self, cx: &mut Context<Self>) {
+        let controls = self.snapshot.borrow().render_options.paint == TreePaint::Controls;
+        if controls && self.shared_style.is_none() {
+            self.shared_style = Some(cx.new(|_| false));
+        }
         let entity_ids = {
             let snapshot = self.snapshot.borrow();
             snapshot
@@ -1247,7 +1480,12 @@ impl RandomizedElementTree {
 
         let weak_entities = Rc::downgrade(&self.entities);
         for element_id in missing_entity_ids {
-            let entity = cx.new(|_| RandomizedElementEntity {
+            let entity = cx.new(|cx| RandomizedElementEntity {
+                shared_style: self.shared_style.as_ref().map(|style| {
+                    let subscription = cx.observe(style, |_, _, cx| cx.notify());
+                    (style.clone(), subscription)
+                }),
+                focus: (controls && element_id == 1).then(|| cx.focus_handle().tab_stop(true)),
                 element_id,
                 snapshot: self.snapshot.clone(),
                 entities: weak_entities.clone(),
@@ -1335,7 +1573,19 @@ impl Render for RandomizedElementTree {
             .when(root.clipped, |element| element.overflow_hidden())
             .when(!root.visible, |element| element.invisible());
         apply_text_style(&mut root_div, &root.rich.text);
-        root_div.child(content)
+        let root_div = root_div.child(content);
+        if snapshot.render_options.paint == TreePaint::Controls {
+            let mut handles = self.scroll_handles.borrow_mut();
+            let scroll = handles.entry(u64::MAX).or_default();
+            root_div
+                .id("controls-pane")
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .into_any_element()
+        } else {
+            root_div.into_any_element()
+        }
     }
 }
 
@@ -1348,13 +1598,16 @@ const ID_GENERATION_SHIFT: u32 = 32;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RenderOptions {
     cached_views: bool,
+    deferred_views: bool,
     hover_styles: bool,
-    paths: bool,
+    paint: TreePaint,
     id_generation: u64,
     root_scope: u8,
 }
 
 struct RandomizedElementEntity {
+    shared_style: Option<(Entity<bool>, crate::Subscription)>,
+    focus: Option<crate::FocusHandle>,
     element_id: u64,
     snapshot: Rc<RefCell<RandomizedElementTreeSnapshot>>,
     entities: Weak<RefCell<RandomizedElementEntities>>,
@@ -1365,14 +1618,14 @@ struct RandomizedElementEntity {
 }
 
 impl Render for RandomizedElementEntity {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.snapshot.borrow();
         let entities = self.entities.upgrade();
         let entities = entities.as_ref().map(|entities| entities.borrow());
         let mut work_counters = self.work_counters.borrow_mut();
         work_counters.record_entity_render(self.element_id);
 
-        snapshot
+        let body = snapshot
             .node(self.element_id)
             .map(|node| {
                 render_node_body(
@@ -1385,7 +1638,30 @@ impl Render for RandomizedElementEntity {
                     snapshot.render_options,
                 )
             })
-            .unwrap_or_else(|| div().into_any_element())
+            .unwrap_or_else(|| div().into_any_element());
+        let body = if let Some((style, _)) = &self.shared_style {
+            let color = if *style.read(cx) { 0x9dbced } else { 0xe0e4ec };
+            div()
+                .text_color(crate::rgb(color))
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        };
+        if let Some(focus) = &self.focus {
+            div()
+                .id("primary-control")
+                .track_focus(focus)
+                .on_key_down(|event, window, cx| {
+                    if event.keystroke.key == "tab" {
+                        window.focus_next(cx);
+                    }
+                })
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        }
     }
 }
 
@@ -1414,6 +1690,52 @@ struct RandomizedElementNode {
     children: Vec<RandomizedElementNode>,
 }
 
+/// Build rows directly instead of walking all prior paths for every insertion.
+/// The first row sits in nested panes; the rest form a wide, non-virtualized list.
+fn control_groups(
+    config: &RandomizedElementTreeConfig,
+    rng: &mut StdRng,
+) -> Vec<RandomizedElementNode> {
+    let mut groups = Vec::new();
+    let mut id = 0;
+    while id < config.element_count {
+        let depth = if id == 0 { rng.random_range(6..=12) } else { 0 };
+        let mut row = RandomizedElementNode::random(id as u64, config, rng);
+        id += 1;
+        row.style.width = 1080.;
+        row.style.height = 36.;
+        row.style.background = crate::rgb(0x292d34).into();
+        row.is_entity = id == 1 || row.is_entity;
+        let columns = rng.random_range(2..=6);
+        for _ in 0..columns {
+            if id >= config.element_count {
+                break;
+            }
+            let mut child = RandomizedElementNode::random(id as u64, config, rng);
+            id += 1;
+            if row.children.is_empty() && groups.is_empty() {
+                child.is_entity = true;
+            }
+            row.children.push(child);
+        }
+        for _ in 0..depth {
+            if id >= config.element_count {
+                break;
+            }
+            let mut parent = RandomizedElementNode::random(id as u64, config, rng);
+            id += 1;
+            parent.style.width = 1080.;
+            parent.style.height = 36.;
+            parent.style.padding = 0.;
+            parent.style.background = Hsla::default();
+            parent.children.push(row);
+            row = parent;
+        }
+        groups.push(row);
+    }
+    groups
+}
+
 impl RandomizedElementNode {
     fn random(id: u64, config: &RandomizedElementTreeConfig, rng: &mut StdRng) -> Self {
         let mut style = RandomizedElementStyle::random_child(rng);
@@ -1425,6 +1747,34 @@ impl RandomizedElementNode {
             && rng.random_bool(config.animation_density);
         if rng.random_bool(0.35) {
             style.rich = RandomizedRichLayout::random(rng);
+        }
+        if config.paint == TreePaint::Workspace {
+            // Hover transitions need persistent element state. The oracle also
+            // exercises anonymous elements, but workspace controls are keyed.
+            style.rich.unkeyed = false;
+            style.height = 26.;
+            style.width = 96. + (id % 4) as f32 * 16.;
+            style.padding = 2.;
+            style.border_width = 1.;
+            style.opacity = 1.;
+            style.corner_radius = 4.;
+            style.visible = true;
+        }
+        if config.paint == TreePaint::Controls {
+            style.rich = RandomizedRichLayout::default();
+            style.visible = true;
+            style.opacity = 1.;
+            style.wrap = false;
+            style.vertical = false;
+            style.height = 28.;
+            style.width = 154.;
+            style.border_width = 0.;
+            style.padding = 3.;
+            style.gap = 4.;
+            style.corner_radius = 4.;
+            style.clipped = false;
+            style.background = crate::rgb(0x303540).into();
+            style.border_color = crate::rgb(0x536478).into();
         }
         Self {
             id,
@@ -2435,8 +2785,24 @@ fn render_node_body(
     work_counters.record_element_render(node.features.handler_count());
     let style = &node.style;
     let rich = &style.rich;
-    let is_scroll = node.id.is_multiple_of(3);
+    let controls = options.paint == TreePaint::Controls;
+    let control = controls && node.children.is_empty();
+    let is_scroll = !controls && node.id.is_multiple_of(3);
     let keyed = node.is_keyed();
+    let workspace = options.paint == TreePaint::Workspace;
+    let path_count = match options.paint {
+        TreePaint::PathStress => 6,
+        TreePaint::Pathless => 0,
+        TreePaint::Oracle => usize::from(node.id.is_multiple_of(8)) * 2,
+        TreePaint::Workspace => usize::from(node.id.is_multiple_of(128)),
+        TreePaint::Controls => usize::from(control && node.id % 40 == 1),
+    };
+    let paint_icon = match options.paint {
+        TreePaint::PathStress | TreePaint::Pathless => false,
+        TreePaint::Oracle => node.id.is_multiple_of(8),
+        TreePaint::Workspace => node.id.is_multiple_of(4),
+        TreePaint::Controls => control && node.id % 10 == 1,
+    };
 
     let mut base = div();
     base = if rich.display_none {
@@ -2548,36 +2914,52 @@ fn render_node_body(
         .when(style.vertical, |element| element.flex_col())
         .when(style.wrap, |element| element.flex_wrap())
         .bg(style.background)
-        .when(options.hover_styles, |element| {
+        .when(controls, |element| element.flex_shrink_0().items_center())
+        .when(control, |element| {
+            element
+                .hover(|hover| hover.bg(style.border_color))
+                .on_drop(|_: &ControlDrag, window, _| window.refresh())
+        })
+        .when(options.hover_styles && !controls, |element| {
             element
                 .hover(|element| {
-                    element
-                        .bg(style.border_color)
-                        .border(px(style.border_width + 1.0))
+                    let element = element.bg(style.border_color);
+                    if workspace {
+                        element
+                    } else {
+                        element.border(px(style.border_width + 1.0))
+                    }
                 })
                 .group_hover("randomized-tree-root", |element| element.opacity(0.65))
         })
         .border(px(style.border_width))
         .border_color(style.border_color)
         .rounded(px(style.corner_radius))
-        .when(node.id.is_multiple_of(2), |element| {
-            element.shadow(vec![
-                crate::BoxShadow::new(px(-style.gap), px(style.gap), style.border_color)
-                    .blur_radius(px(style.corner_radius)),
-            ])
-        })
+        .when(
+            node.id
+                .is_multiple_of(if workspace || controls { 32 } else { 2 }),
+            |element| {
+                element.shadow(vec![
+                    crate::BoxShadow::new(px(-style.gap), px(style.gap), style.border_color)
+                        .blur_radius(px(style.corner_radius)),
+                ])
+            },
+        )
         .opacity(style.opacity)
         .when(style.clipped, |element| element.overflow_hidden())
         .when(!style.visible, |element| element.invisible())
         .when(node.features.action_handler, |element| {
             element.on_action(|_: &RandomizedElementTreeAction, _window, _cx| {})
         })
-        .when(node.features.key_context, |element| {
-            element
-                .key_context("RandomizedElementTree")
-                .tab_index((node.id % 5) as isize)
-                .tab_stop(!node.id.is_multiple_of(7))
-        })
+        .when(
+            node.features.key_context || (control && node.id == 2),
+            |element| {
+                element
+                    .key_context("RandomizedElementTree")
+                    .tab_index((node.id % 5) as isize)
+                    .tab_stop(!node.id.is_multiple_of(7))
+            },
+        )
         .when(node.id.is_multiple_of(5), |element| element.tab_group())
         .when(node.features.animated, |element| {
             element.child(
@@ -2593,15 +2975,58 @@ fn render_node_body(
                     ),
             )
         })
-        .when(node.id % 4 == 1 || style.label != 0, |element| {
-            let label = LABELS[style.label % LABELS.len()];
-            element.underline().child(render_rich_text(
-                node.id,
-                label,
-                &rich.text,
-                options.id_generation,
-            ))
+        .when(control, |element| {
+            let label = if style.label == 0 {
+                match node.id % 5 {
+                    0 => "src/platform/renderer.rs",
+                    1 => "Open project",
+                    2 => "window.rs  ×",
+                    3 => "  ▸  src",
+                    _ => "let scene = window.rendered_scene();",
+                }
+            } else {
+                LABELS[style.label % LABELS.len()]
+            };
+            element
+                .text_sm()
+                .when(node.id % 5 == 3, |el| el.pl(px(18.)))
+                .when(node.id % 5 == 2, |el| {
+                    el.border_b_2().border_color(crate::rgb(0x629bea))
+                })
+                .when(paint_icon, |el| el.pl(px(18.)))
+                .child(div().truncate().child(label))
         })
+        .when(
+            !controls
+                && (node.id % 4 == 1
+                    || style.label != 0
+                    || (workspace && node.children.is_empty())),
+            |element| {
+                let label = if workspace && style.label == 0 {
+                    const NAMES: [&str; 6] = [
+                        "window.rs",
+                        "Open recent",
+                        "src",
+                        "Cargo.toml",
+                        "42 changes",
+                        "Search files…",
+                    ];
+                    NAMES[node.id as usize % NAMES.len()]
+                } else {
+                    LABELS[style.label % LABELS.len()]
+                };
+                element
+                    .when(!workspace || node.id.is_multiple_of(16), |el| {
+                        el.underline()
+                    })
+                    .child(render_rich_text(
+                        node.id,
+                        label,
+                        &rich.text,
+                        options.id_generation,
+                    ))
+            },
+        )
         .map(|element| match rich.measured {
             RandomizedMeasuredContent::None => element,
             RandomizedMeasuredContent::KeyedLeaf {
@@ -2732,43 +3157,49 @@ fn render_node_body(
                 .with_priority(popup.priority),
             )
         })
-        .child({
-            let color = style.border_color;
-            let width = style.border_width;
-            let bend = style.corner_radius;
-            crate::canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    if !options.paths {
-                        return;
-                    }
-                    for index in 0..6 {
-                        let mut path = if index % 2 == 0 {
-                            crate::PathBuilder::fill()
-                        } else {
-                            crate::PathBuilder::stroke(px(width + 0.5))
-                        };
-                        let origin =
-                            bounds.origin + crate::point(px(index as f32 * 3.0 - 8.0), px(-4.0));
-                        path.move_to(origin);
-                        path.curve_to(
-                            origin + crate::point(bounds.size.width, bounds.size.height),
-                            origin + crate::point(px(bend), px(-bend)),
-                        );
-                        path.line_to(origin + crate::point(px(-bend), bounds.size.height));
-                        path.close();
-                        window.paint_path(
-                            path.build().expect("generated path must tessellate"),
-                            color,
-                        );
-                    }
-                },
-            )
-            .absolute()
-            .size_full()
-        })
+        .when(
+            paint_icon || path_count != 0 || options.paint == TreePaint::Pathless,
+            |element| {
+                element.child({
+                    let color = style.border_color;
+                    let width = style.border_width;
+                    let bend = style.corner_radius;
+                    let grayscale = style.clipped;
+                    crate::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            if paint_icon {
+                                paint_icons(bounds.origin, color, grayscale, window, cx);
+                            }
+                            for index in 0..path_count {
+                                let mut path = if index % 2 == 0 {
+                                    crate::PathBuilder::fill()
+                                } else {
+                                    crate::PathBuilder::stroke(px(width + 0.5))
+                                };
+                                let origin = bounds.origin
+                                    + crate::point(px(index as f32 * 3.0 - 8.0), px(-4.0));
+                                path.move_to(origin);
+                                path.curve_to(
+                                    origin + crate::point(bounds.size.width, bounds.size.height),
+                                    origin + crate::point(px(bend), px(-bend)),
+                                );
+                                path.line_to(origin + crate::point(px(-bend), bounds.size.height));
+                                path.close();
+                                window.paint_path(
+                                    path.build().expect("generated path must tessellate"),
+                                    color,
+                                );
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                })
+            },
+        )
         .children(node.children.iter().map(|child| {
-            if let Some(entities) = entities {
+            let body = if let Some(entities) = entities {
                 render_node(
                     child,
                     entities,
@@ -2788,6 +3219,20 @@ fn render_node_body(
                     work_counters,
                     options,
                 )
+            };
+            // A deferred popup containing only a label cannot exercise stale
+            // nested view ranges when its parent skips a frame and then redraws.
+            if options.deferred_views
+                && rich.popup.is_some()
+                && child.is_entity
+                && node
+                    .children
+                    .first()
+                    .is_some_and(|first| first.id == child.id)
+            {
+                deferred(body).into_any_element()
+            } else {
+                body
             }
         }));
 
@@ -2802,6 +3247,11 @@ fn render_node_body(
                 .entry(node.id)
                 .or_insert_with(crate::ScrollHandle::new);
             element.overflow_scroll().track_scroll(handle)
+        })
+        .when(control && node.id % 5 == 1, |element| {
+            element
+                .tooltip(|_, cx| cx.new(|_| ControlPreview).into())
+                .on_drag(ControlDrag, |_, _, _, cx| cx.new(|_| ControlPreview))
         })
         .when(node.features.click_handler, |element| {
             element.cursor_pointer().on_click(|_event, _window, _cx| {})
@@ -2820,6 +3270,44 @@ fn render_node_body(
     } else {
         element
     }
+}
+
+struct ControlDrag;
+struct ControlPreview;
+
+impl Render for ControlPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().p_1().bg(crate::rgb(0x454951)).child("Open project")
+    }
+}
+
+// Keep one immutable asset, as a real UI does. Even with the test platform's
+// no-op glyph rasterizer this exercises both sprite lanes and atlas reuse.
+fn paint_icons(
+    origin: crate::Point<Pixels>,
+    color: Hsla,
+    grayscale: bool,
+    window: &mut Window,
+    cx: &App,
+) {
+    use std::sync::{Arc, OnceLock};
+    static IMAGE: OnceLock<Arc<crate::RenderImage>> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| {
+        let pixels = image::RgbaImage::from_pixel(8, 8, image::Rgba([120, 88, 220, 255]));
+        Arc::new(crate::RenderImage::new([image::Frame::new(pixels)]))
+    });
+    let bounds = Bounds::new(origin, size(px(12.), px(12.)));
+    window.paint_layer(|window| {
+        window.paint_image(bounds, bounds, crate::Corners::all(px(3.)), image.clone(), 0, grayscale).unwrap();
+        window.paint_svg(
+            bounds,
+            "randomized-tree/check.svg".into(),
+            Some(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M2 6L5 9L10 3" stroke="black" fill="none"/></svg>"#),
+            crate::TransformationMatrix::unit(),
+            color,
+            cx,
+        ).unwrap();
+    });
 }
 
 fn insert_node(
@@ -2981,8 +3469,8 @@ fn random_opacity(rng: &mut StdRng) -> f32 {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, Background, BorderStyle, Bounds, ContentMask, Corners, Edges, Pixels,
-        ScaledPixels, Size, TestAppContext, size,
+        AnyWindowHandle, Bounds, ContentMask, Corners, Pixels, ScaledPixels, Size, TestAppContext,
+        size,
     };
     use proptest::prelude::*;
     use std::collections::BTreeSet;
@@ -2992,62 +3480,95 @@ mod tests {
     const WINDOW_SIZE: Size<Pixels> = size(px(1200.0), px(900.0));
 
     #[derive(Debug, PartialEq)]
+    enum TabOperation {
+        Group(isize),
+        End,
+        Insert(Option<usize>, isize, bool),
+    }
+
+    #[derive(Debug, PartialEq)]
     struct SceneSnapshot {
-        quads: Vec<QuadSnapshot>,
-        /// Every other primitive kind, formatted without the per-window atlas tile
-        /// IDs, which differ between two windows drawing the same scene.
-        other_primitives: Vec<String>,
+        dispatch: Vec<crate::key_dispatch::DispatchSnapshot>,
+        tabs: Vec<TabOperation>,
+        focus: Option<usize>,
+        mouse_listeners: usize,
+        counts: crate::PrimitiveCounts,
+        quads: Vec<crate::Quad>,
+        shadows: Vec<crate::Shadow>,
+        underlines: Vec<crate::Underline>,
+        paths: Vec<crate::PaintedPath>,
+        sprites: Vec<SpriteSnapshot>,
         element_ids: BTreeSet<u64>,
     }
 
     impl SceneSnapshot {
         fn from_window(window: &Window) -> Self {
-            let scene = &window.rendered_frame.scene;
-            let other_primitives = scene
-                .shadows
+            use crate::tab_stop::TabStopOperation;
+            let frame = &window.rendered_frame;
+            let dispatch = &frame.dispatch_tree;
+            let tabs = frame
+                .tab_stops
+                .insertion_history
                 .iter()
-                .map(|shadow| format!("{shadow:?}"))
-                .chain(
-                    scene
-                        .underlines
-                        .iter()
-                        .map(|underline| format!("{underline:?}")),
-                )
-                .chain(scene.paths.iter().map(|path| format!("{path:?}")))
-                .chain(scene.monochrome_sprites.iter().map(|sprite| {
-                    format!(
-                        "monochrome {} {:?} {:?} {:?} {:?}",
+                .map(|op| match op {
+                    TabStopOperation::Insert(handle) => TabOperation::Insert(
+                        dispatch.focus_index(handle.id),
+                        handle.tab_index,
+                        handle.tab_stop,
+                    ),
+                    TabStopOperation::Group(index) => TabOperation::Group(*index),
+                    TabStopOperation::GroupEnd => TabOperation::End,
+                })
+                .collect();
+            let scene = &frame.scene;
+            let counts = scene.primitive_counts();
+            // Neither is generated here. Don't silently accept an unexamined lane.
+            assert_eq!((counts.native_views, counts.surfaces), (0, 0));
+            let sprites = scene
+                .monochrome_sprites
+                .iter()
+                .map(|sprite| {
+                    SpriteSnapshot::Monochrome(
                         sprite.order,
                         sprite.bounds,
                         sprite.content_mask,
                         sprite.color,
-                        sprite.transformation
+                        sprite.transformation,
+                        sprite.animation,
                     )
-                }))
+                })
                 .chain(scene.subpixel_sprites.iter().map(|sprite| {
-                    format!(
-                        "subpixel {} {:?} {:?} {:?} {:?}",
+                    SpriteSnapshot::Subpixel(
                         sprite.order,
                         sprite.bounds,
                         sprite.content_mask,
                         sprite.color,
-                        sprite.transformation
+                        sprite.transformation,
                     )
                 }))
                 .chain(scene.polychrome_sprites.iter().map(|sprite| {
-                    format!(
-                        "polychrome {} {:?} {:?} {:?} {}",
+                    SpriteSnapshot::Polychrome(
                         sprite.order,
                         sprite.bounds,
                         sprite.content_mask,
                         sprite.grayscale,
-                        sprite.opacity
+                        sprite.opacity,
+                        sprite.corner_radii,
                     )
                 }))
                 .collect();
             Self {
-                quads: scene.quads.iter().map(QuadSnapshot::from).collect(),
-                other_primitives,
+                dispatch: dispatch.snapshot(),
+                tabs,
+                focus: frame.focus.and_then(|id| dispatch.focus_index(id)),
+                mouse_listeners: frame.mouse_listeners.len(),
+                counts,
+                quads: scene.quads.clone(),
+                shadows: scene.shadows.clone(),
+                underlines: scene.underlines.clone(),
+                // Cloning a path shares its immutable tile and curve arrays.
+                paths: scene.paths.clone(),
+                sprites,
                 element_ids: window
                     .rendered_frame
                     .element_states
@@ -3064,31 +3585,32 @@ mod tests {
         }
     }
 
+    // Atlas allocation coordinates and tile IDs are local to each window.
     #[derive(Debug, PartialEq)]
-    struct QuadSnapshot {
-        order: u32,
-        border_style: BorderStyle,
-        bounds: Bounds<ScaledPixels>,
-        content_mask: ContentMask<ScaledPixels>,
-        background: Background,
-        border_color: Hsla,
-        corner_radii: Corners<ScaledPixels>,
-        border_widths: Edges<ScaledPixels>,
-    }
-
-    impl From<&crate::Quad> for QuadSnapshot {
-        fn from(quad: &crate::Quad) -> Self {
-            Self {
-                order: quad.order,
-                border_style: quad.border_style,
-                bounds: quad.bounds,
-                content_mask: quad.content_mask,
-                background: quad.background,
-                border_color: quad.border_color,
-                corner_radii: quad.corner_radii,
-                border_widths: quad.border_widths,
-            }
-        }
+    enum SpriteSnapshot {
+        Monochrome(
+            u32,
+            Bounds<ScaledPixels>,
+            ContentMask<ScaledPixels>,
+            Hsla,
+            crate::TransformationMatrix,
+            crate::SpriteAnimationId,
+        ),
+        Subpixel(
+            u32,
+            Bounds<ScaledPixels>,
+            ContentMask<ScaledPixels>,
+            Hsla,
+            crate::TransformationMatrix,
+        ),
+        Polychrome(
+            u32,
+            Bounds<ScaledPixels>,
+            ContentMask<ScaledPixels>,
+            crate::PaddedBool32,
+            f32,
+            Corners<ScaledPixels>,
+        ),
     }
 
     #[gpui::test]
@@ -3345,6 +3867,328 @@ mod tests {
         scene
     }
 
+    #[gpui::test]
+    fn every_mutation_matches_fresh_output(cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::oracle(0)
+            .with_topology(RandomizedElementTreeTopology::Wide)
+            .with_hover_styles(false);
+        let window = cx.open_window(WINDOW_SIZE, |_, cx| {
+            RandomizedElementTree::new_with_config(config, cx)
+        });
+        let root = window.root(cx).unwrap();
+        let window = AnyWindowHandle::from(window);
+        for (step, kind) in RandomizedElementTreeMutationKind::ALL
+            .into_iter()
+            .enumerate()
+        {
+            let mutation = root.update(cx, |tree, cx| tree.apply_mutation(kind, cx));
+            assert_matches_reference(&root, window, cx, config, Some((step, mutation)));
+            // Don't leave the rest of the coverage pass behind an invisible root.
+            if kind == RandomizedElementTreeMutationKind::RootVisibility {
+                root.update(cx, |tree, cx| tree.apply_mutation(kind, cx));
+                draw_window(window, cx);
+            }
+        }
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn controls_exercise_input_and_paint(cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::controls(0, 256);
+        let window = cx.open_window(WINDOW_SIZE, |_, cx| {
+            RandomizedElementTree::new_with_config(config, cx)
+        });
+        let root = window.root(cx).unwrap();
+        let window = AnyWindowHandle::from(window);
+        let initial = draw_window(window, cx);
+        assert!(
+            initial.counts.paths > 0
+                && initial.counts.monochrome_sprites > 0
+                && initial.counts.polychrome_sprites > 0
+        );
+        assert!(!initial.tabs.is_empty());
+        assert!(!initial.dispatch.is_empty());
+        let mut focus = None;
+        for step in 0..12 {
+            cx.update_window(window, |_, window, cx| {
+                RandomizedElementTree::control_update(&root, step, window, cx);
+            })
+            .unwrap();
+            let frame = draw_window(window, cx);
+            match step {
+                1 => {
+                    cx.run_until_parked();
+                    cx.dispatcher
+                        .advance_clock(std::time::Duration::from_millis(600));
+                    cx.run_until_parked();
+                    draw_window(window, cx);
+                    assert!(
+                        cx.update_window(window, |_, window, _| !window
+                            .rendered_frame
+                            .tooltip_requests
+                            .is_empty())
+                            .unwrap()
+                    );
+                }
+                3 => assert!(cx.update(|cx| cx.has_active_drag()), "drag did not start"),
+                5 => assert!(!cx.update(|cx| cx.has_active_drag())),
+                6 => {
+                    focus = frame.focus;
+                    assert!(focus.is_some());
+                }
+                7 => assert_ne!(frame.focus, focus),
+                8 => assert!(root.read_with(cx, |tree, _| {
+                    tree.scroll_handles.borrow()[&u64::MAX].offset().y < px(0.)
+                })),
+                11 => assert!(
+                    cx.update_window(window, |_, window, _| window
+                        .rendered_frame
+                        .tooltip_requests
+                        .is_empty())
+                        .unwrap()
+                ),
+                _ => {}
+            }
+        }
+        root.update(cx, |tree, cx| {
+            tree.reset_work_counters();
+            tree.toggle_shared_style(cx);
+        });
+        draw_window(window, cx);
+        assert!(root.read_with(cx, |tree, _| tree.work_counters().entity_render_count() > 1));
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    #[gpui::test(iterations = 2)]
+    fn controls_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config =
+            RandomizedElementTreeConfig::controls(rng.random(), 128).with_cached_views(true);
+        compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
+    }
+
+    /// Unlike the fixed histories, allow proptest to delete mutations and
+    /// shrink the initial model when reducing a failure.
+    #[gpui::property_test(config = ProptestConfig { cases: 4, ..Default::default() })]
+    fn shrinkable_render_history(
+        cx: &mut TestAppContext,
+        seed: u64,
+        #[strategy = 1usize..33] count: usize,
+        #[strategy = prop::collection::vec(0usize..RandomizedElementTreeMutationKind::ALL.len(), 1..25)]
+        mutations: Vec<usize>,
+    ) {
+        let config = RandomizedElementTreeConfig::new(seed, count)
+            .with_entity_density(0.6)
+            .with_handler_density(0.3)
+            .with_paint(TreePaint::Oracle);
+        let window = cx.open_window(WINDOW_SIZE, |_, cx| {
+            RandomizedElementTree::new_with_config(config, cx)
+        });
+        let root = window.root(cx).unwrap();
+        let window = AnyWindowHandle::from(window);
+        for (step, mutation) in mutations.into_iter().enumerate() {
+            let applied = root.update(cx, |tree, cx| {
+                tree.apply_mutation(RandomizedElementTreeMutationKind::ALL[mutation], cx)
+            });
+            assert_matches_reference(&root, window, cx, config, Some((step, applied)));
+        }
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    /// Keep both windows alive so scroll state survives.
+    #[gpui::test(iterations = 4)]
+    fn incremental_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::oracle(rng.random());
+        compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
+    }
+
+    #[gpui::test(iterations = 4)]
+    fn cached_updates_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::oracle(rng.random())
+            .with_cached_views(true)
+            .with_deferred_views(false)
+            .with_hover_styles(false);
+        compare_frames(config, FrameDriver::CachedUpdates, &mut rng, cx);
+    }
+
+    // Keep the strict case reproducible. The existing range cache can replay
+    // stale deferred dispatch IDs (seed 2), old group-hover opacity (7) or
+    // lose output across visibility (16).
+    // Run against frame records with --ignored; compare every frame, not just
+    // the settled result after a compensating refresh.
+    #[gpui::test(seeds(2, 7, 16))]
+    #[ignore = "existing cached view replay diverges from a forced refresh"]
+    fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::oracle(rng.random()).with_cached_views(true);
+        compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
+    }
+
+    #[gpui::test(iterations = 2)]
+    fn workspace_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        compare_frames(
+            RandomizedElementTreeConfig::workspace(rng.random(), 64),
+            FrameDriver::EveryStep,
+            &mut rng,
+            cx,
+        );
+    }
+
+    #[gpui::test(seed = 29)]
+    #[ignore = "hover after layout changes can leave the displayed frame stale"]
+    fn workspace_invalidation_matches_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        compare_frames(
+            RandomizedElementTreeConfig::workspace(rng.random(), 64),
+            FrameDriver::WhenDirty,
+            &mut rng,
+            cx,
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FrameDriver {
+        WhenDirty,
+        EveryStep,
+        CachedUpdates,
+    }
+
+    fn compare_frames(
+        config: RandomizedElementTreeConfig,
+        driver: FrameDriver,
+        rng: &mut StdRng,
+        cx: &mut TestAppContext,
+    ) {
+        // Drag state is app-wide. Windows in the same app would steal each
+        // other's drag, making the result depend on which window ran first.
+        let mut reference = cx.new_app();
+        let mut apps = [cx, &mut reference];
+        let windows = apps.each_mut().map(|cx| {
+            let window = cx.open_window(WINDOW_SIZE, move |_, cx| {
+                RandomizedElementTree::new_with_config(config, cx)
+            });
+            let root = window.root(*cx).unwrap();
+            (AnyWindowHandle::from(window), root)
+        });
+        use RandomizedElementTreeMutationKind::*;
+        // Scale and rem-size changes are covered by the layout oracle below.
+        // This driver keeps the coordinate system fixed between input events.
+        // Input cases use the non-hovering cached fixture. Hover and
+        // scrolling together need a separate check for event-driven redraws.
+        let steps = if driver == FrameDriver::CachedUpdates {
+            26
+        } else {
+            24
+        };
+        for step in 0..steps {
+            let change = match (config.paint, step) {
+                (TreePaint::Workspace | TreePaint::Controls, _) | (_, 0) => None,
+                // Scroll and focus alongside an edit. A skipped draw may
+                // otherwise advance just the reference's scroll clamping.
+                (_, 1 | 24 | 25) => Some(RootColor),
+                (_, 2) => Some(ChildPopup),
+                (_, 3) => Some(ChildColor),
+                (_, 4) => Some(ChildText),
+                (_, 5) => Some(ChildMeasuredContent),
+                _ => {
+                    let kinds = RandomizedElementTreeMutationKind::ALL;
+                    let kind = kinds[rng.random_range(0..kinds.len())];
+                    // The bounded cached-only test isolates ordinary reuse. The
+                    // strict test above also exercises visibility and group hover.
+                    if driver == FrameDriver::CachedUpdates
+                        && matches!(kind, RootVisibility | ChildVisibility)
+                    {
+                        Some(ChildColor)
+                    } else {
+                        Some(kind)
+                    }
+                }
+            };
+            let [actual, expected] = [0, 1].map(|index| {
+                let cx = &mut *apps[index];
+                let (window, root) = &windows[index];
+                if config.paint == TreePaint::Controls {
+                    cx.update_window(*window, |_, window, cx| {
+                        RandomizedElementTree::control_update(root, step, window, cx);
+                    })
+                    .unwrap();
+                } else if config.paint == TreePaint::Workspace {
+                    cx.update_window(*window, |_, window, cx| {
+                        root.update(cx, |tree, cx| tree.workspace_update(step, window, cx));
+                    })
+                    .unwrap();
+                } else if let Some(kind) = change {
+                    root.update(cx, |tree, cx| tree.apply_mutation(kind, cx));
+                }
+                if config.paint == TreePaint::Oracle && step >= 24 {
+                    cx.update_window(*window, |_, window, cx| match step {
+                        24 => {
+                            window.dispatch_event(
+                                crate::PlatformInput::Scroll(crate::ScrollEvent {
+                                    position: point(px(48.), px(48.)),
+                                    delta: crate::ScrollDelta::Pixels(point(px(0.), px(-32.5))),
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        }
+                        _ => window.focus_next(cx),
+                    })
+                    .unwrap();
+                }
+                cx.update_window(*window, |_, window, cx| {
+                    if index == 1 {
+                        window.clear_layout_cache();
+                        window.refresh();
+                    }
+                    // Unconditional draws can mask missed notifications.
+                    if step == 0
+                        || driver == FrameDriver::EveryStep
+                        || window.invalidator.is_dirty()
+                    {
+                        window.draw(cx).clear(cx);
+                    }
+                    snapshot_with_hitboxes(window)
+                })
+                .unwrap()
+            });
+            if actual != expected {
+                fn first_diff<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
+                    a.iter()
+                        .zip(b)
+                        .position(|(a, b)| a != b)
+                        .or_else(|| (a.len() != b.len()).then_some(a.len().min(b.len())))
+                }
+                panic!(
+                    "stale frame at step {step}, {change:?}, {config:?}: {:?} vs {:?}; \
+                     first differing indices: quad {:?}, shadow {:?}, underline {:?}, path {:?}, \
+                     sprite {:?}, hitbox {:?}, dispatch {:?}, tabs {:?}; focus {:?} vs {:?}, \
+                     listeners {} vs {}; element IDs match: {}",
+                    actual.0.counts,
+                    expected.0.counts,
+                    first_diff(&actual.0.quads, &expected.0.quads),
+                    first_diff(&actual.0.shadows, &expected.0.shadows),
+                    first_diff(&actual.0.underlines, &expected.0.underlines),
+                    first_diff(&actual.0.paths, &expected.0.paths),
+                    first_diff(&actual.0.sprites, &expected.0.sprites),
+                    first_diff(&actual.1, &expected.1),
+                    first_diff(&actual.0.dispatch, &expected.0.dispatch),
+                    first_diff(&actual.0.tabs, &expected.0.tabs),
+                    actual.0.focus,
+                    expected.0.focus,
+                    actual.0.mouse_listeners,
+                    expected.0.mouse_listeners,
+                    actual.0.element_ids == expected.0.element_ids
+                );
+            }
+        }
+        for (cx, (window, _)) in apps.into_iter().zip(windows) {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        reference.quit();
+    }
+
     /// Applies the same random changes to two windows, one keeping its layout nodes
     /// between frames and one rebuilding them every frame, and checks they draw the same
     /// scene and hitboxes after every change.
@@ -3445,14 +4289,14 @@ mod tests {
                     "cached layout diverged at step {step} (change {change}, mutation {mutation:?}, \
                      scale_factor {scale_factor}, rem_size {rem_size:?}) for {config:?}\n\
                      quad counts: cached={} uncached={}\n\
-                     other_primitives counts: cached={} uncached={}\n\
+                     primitives: cached={:?} uncached={:?}\n\
                      hitbox counts: cached={} uncached={}\n\
                      first_quad_diff: {first_quad_diff:?}\n\
                      first_hitbox_diff: {first_hitbox_diff:?}",
                     cached_frame.0.quads.len(),
                     uncached_frame.0.quads.len(),
-                    cached_frame.0.other_primitives.len(),
-                    uncached_frame.0.other_primitives.len(),
+                    cached_frame.0.counts,
+                    uncached_frame.0.counts,
                     cached_frame.1.len(),
                     uncached_frame.1.len(),
                 );
@@ -3465,22 +4309,27 @@ mod tests {
         }
     }
 
+    type HitboxSnapshot = (Bounds<Pixels>, ContentMask<Pixels>, crate::HitboxBehavior);
+
     fn draw_window_with_hitboxes(
         window: AnyWindowHandle,
         cx: &mut TestAppContext,
-    ) -> (SceneSnapshot, Vec<Bounds<Pixels>>) {
-        let scene = draw_window(window, cx);
-        let hitboxes = cx
-            .update_window(window, |_, window, _| {
-                window
-                    .rendered_frame
-                    .hitboxes
-                    .iter()
-                    .map(|hitbox| hitbox.bounds)
-                    .collect()
-            })
-            .expect("window should remain open");
-        (scene, hitboxes)
+    ) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            snapshot_with_hitboxes(window)
+        })
+        .expect("window should remain open")
+    }
+
+    fn snapshot_with_hitboxes(window: &Window) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
+        let hitboxes = window
+            .rendered_frame
+            .hitboxes
+            .iter()
+            .map(|hitbox| (hitbox.bounds, hitbox.content_mask, hitbox.behavior))
+            .collect();
+        (SceneSnapshot::from_window(window), hitboxes)
     }
 
     fn draw_window(window: AnyWindowHandle, cx: &mut TestAppContext) -> SceneSnapshot {
