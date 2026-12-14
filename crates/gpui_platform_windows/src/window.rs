@@ -2173,7 +2173,6 @@ mod tests {
                     );
                     cx.new(|_| Empty)
                 });
-                let result = result.clone();
                 let executor = cx.foreground_executor().clone();
                 cx.spawn(async move |cx| {
                     let handle = window.await.unwrap();

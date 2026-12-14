@@ -9950,6 +9950,10 @@ mod tests {
             fn gpu_specs(&self) -> Option<crate::GpuSpecs> {
                 None
             }
+            #[cfg(target_os = "windows")]
+            fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
+                unimplemented!()
+            }
         }
 
         let initial = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
