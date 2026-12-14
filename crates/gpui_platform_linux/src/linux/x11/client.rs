@@ -2241,9 +2241,11 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     let Some(window_ref) = state.windows.get(&x_window) else {
         return;
     };
+    let is_mapped = window_ref.is_mapped;
     let visibility = window_ref.visibility();
     let window = window_ref.window.clone();
     drop(state);
+    window.set_mapped(is_mapped);
     window.set_visibility(visibility);
 }
 

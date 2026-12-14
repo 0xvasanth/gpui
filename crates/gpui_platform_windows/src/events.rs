@@ -1019,8 +1019,18 @@ impl WindowsWindowInner {
             }
         }
 
-        // `WM_SIZE` only arrives if the client area's size in device pixels changed,
-        // but its logical size has changed with the scale either way.
+        // `WM_SIZE` and `WM_MOVE` only arrive if the client area's device-pixel
+        // size or origin changed, but both logical values change with the scale
+        // either way.
+        let mut client_origin = POINT::default();
+        // SAFETY: `handle` is this window's live HWND on the UI thread.
+        if unsafe { ClientToScreen(handle, &mut client_origin) }.as_bool() {
+            self.state.origin.set(logical_point(
+                client_origin.x as f32,
+                client_origin.y as f32,
+                new_scale_factor,
+            ));
+        }
         let mut client = RECT::default();
         unsafe { GetClientRect(handle, &mut client) }.log_err();
         let device_size = size(DevicePixels(client.right), DevicePixels(client.bottom));
@@ -1031,6 +1041,9 @@ impl WindowsWindowInner {
     }
 
     pub(crate) fn reconcile_display(self: &Rc<Self>, handle: HWND) {
+        if self.destroyed.get() {
+            return;
+        }
         // SAFETY: `handle` is this window's live HWND on the UI thread.
         let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if monitor.is_invalid() {

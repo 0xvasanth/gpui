@@ -344,6 +344,9 @@ pub(crate) struct X11WindowState {
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
     visibility: WindowVisibility,
+    /// Mirrors `WindowRef::is_mapped` so `set_bounds` only sends EWMH
+    /// `_NET_MOVERESIZE_WINDOW` messages while the window manager manages it.
+    is_mapped: bool,
     hovered: bool,
     force_render_after_recovery: bool,
     client_side_decorations_supported: bool,
@@ -887,8 +890,8 @@ impl X11WindowState {
             }
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
-            let supports_net_moveresize_window =
-                wm_supports_atom(xcb, atoms, visual_set.root, atoms._NET_MOVERESIZE_WINDOW);
+            let supports_net_moveresize_window = params.kind != WindowKind::PopUp
+                && wm_supports_atom(xcb, atoms, visual_set.root, atoms._NET_MOVERESIZE_WINDOW);
 
             Ok(Self {
                 parent,
@@ -907,6 +910,7 @@ impl X11WindowState {
                 wm_state: WmState::default(),
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
+                is_mapped: false,
                 hovered: false,
                 force_render_after_recovery: false,
                 appearance,
@@ -1452,6 +1456,10 @@ impl X11WindowStatePtr {
         }
     }
 
+    pub(crate) fn set_mapped(&self, is_mapped: bool) {
+        self.state.borrow_mut().is_mapped = is_mapped;
+    }
+
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
         if std::mem::replace(&mut self.state.borrow_mut().visibility, visibility) == visibility {
             return;
@@ -1559,7 +1567,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
-        let (x, y, width, height, supports_ewmh, x_root_window, moveresize_atom) = {
+        let (x, y, width, height, use_ewmh, x_root_window, moveresize_atom) = {
             let state = self.0.state.borrow();
             if state.wm_state.fullscreen || state.wm_state.is_maximized() {
                 return;
@@ -1570,19 +1578,20 @@ impl PlatformWindow for X11Window {
                 bounds.origin.y.0,
                 bounds.size.width.0.max(1) as u32,
                 bounds.size.height.0.max(1) as u32,
-                state.supports_net_moveresize_window,
+                state.supports_net_moveresize_window && state.is_mapped,
                 state.x_root_window,
                 state.atoms._NET_MOVERESIZE_WINDOW,
             )
         };
 
-        // Prefer `_NET_MOVERESIZE_WINDOW` with `StaticGravity` (10) so EWMH
-        // reparenting window managers interpret `(x, y)` as the client window's
-        // origin rather than the server-side frame's origin. Fall back to
-        // `ConfigureWindow` when no EWMH window manager advertises support.
-        // Both requests are sent without blocking on a round-trip reply;
-        // `ConfigureNotify` delivers the authoritative geometry.
-        if supports_ewmh {
+        // Prefer `_NET_MOVERESIZE_WINDOW` with `StaticGravity` (10) for mapped,
+        // WM-managed windows so EWMH reparenting window managers interpret
+        // `(x, y)` as the client window's origin rather than the server-side
+        // frame's origin. Fall back to `ConfigureWindow` for override-redirect
+        // popups, unmapped windows, or when no EWMH window manager advertises
+        // support. Both requests are sent without blocking on a round-trip
+        // reply; `ConfigureNotify` delivers the authoritative geometry.
+        if use_ewmh {
             const STATIC_GRAVITY: u32 = 10;
             const FLAG_X: u32 = 1 << 8;
             const FLAG_Y: u32 = 1 << 9;

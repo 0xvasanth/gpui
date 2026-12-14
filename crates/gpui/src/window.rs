@@ -3642,12 +3642,13 @@ impl Window {
     /// (best-effort within the current X screen; `display_id` is ignored on X11).
     ///
     /// Bounds updates are asynchronous on native desktop backends and subject
-    /// to platform and window-manager constraints. Ignored when an explicit
-    /// `Some(display_id)` is not currently connected, or while the window is
-    /// fullscreen (and while maximized or minimized on Windows, or maximized on
-    /// X11). Platforms that cannot position top-level windows (such as Wayland,
-    /// web, and iOS) delegate to [`Self::resize`] when not fullscreen, which
-    /// may itself be a no-op (for example on iOS).
+    /// to platform and window-manager constraints. On backends that honor
+    /// `display_id` (macOS, Windows, and `TestWindow`), ignored when an
+    /// explicit `Some(display_id)` is not currently connected. Ignored while
+    /// the window is fullscreen (and while maximized or minimized on Windows,
+    /// or maximized on X11). Platforms that cannot position top-level windows
+    /// (such as Wayland, web, and iOS) delegate to [`Self::resize`] when not
+    /// fullscreen, which may itself be a no-op (for example on iOS).
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
         self.platform_window.set_bounds(bounds, display_id);
     }
