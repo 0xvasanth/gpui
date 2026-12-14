@@ -1230,6 +1230,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn resize(&mut self, size: Size<Pixels>);
+    /// Sets the window's bounds (origin and size), relative to `display_id`
+    /// (or the window's current display when `None`).
+    ///
+    /// Platforms that do not let applications position top-level windows (such
+    /// as Wayland, web, or iOS) resize the window to `bounds.size` instead.
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
+        self.resize(bounds.size);
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;

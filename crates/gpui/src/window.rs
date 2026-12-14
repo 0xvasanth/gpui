@@ -3629,6 +3629,15 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// Sets the window's bounds (origin and size), relative to `display_id`
+    /// (or the window's current display when `None`).
+    ///
+    /// Platforms that do not let applications position top-level windows (such
+    /// as Wayland, web, or iOS) resize the window to `bounds.size` instead.
+    pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        self.platform_window.set_bounds(bounds, display_id);
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
@@ -9620,6 +9629,91 @@ mod tests {
                 Empty
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_window_set_bounds_and_stable_display_uuid(cx: &mut TestAppContext) {
+        use crate::{Bounds, DisplayId, WindowBounds, WindowOptions, point, px, size};
+
+        let second_id = DisplayId::new(2);
+        cx.simulate_display_added(second_id, None);
+        let original_uuid = cx.update(|cx| {
+            cx.displays()
+                .into_iter()
+                .find(|display| display.id() == second_id)
+                .unwrap()
+                .uuid()
+                .unwrap()
+        });
+
+        // Removing and re-adding the same simulated display keeps its UUID.
+        cx.simulate_display_removed(second_id);
+        cx.simulate_display_added(second_id, None);
+        let readded_uuid = cx.update(|cx| {
+            cx.displays()
+                .into_iter()
+                .find(|display| display.id() == second_id)
+                .unwrap()
+                .uuid()
+                .unwrap()
+        });
+        assert_eq!(original_uuid, readded_uuid);
+
+        let window = cx.add_window(|_, _| Empty);
+        let moved_to = Rc::new(RefCell::new(Vec::new()));
+        let _sub = window
+            .update(cx, {
+                let moved_to = moved_to.clone();
+                move |_, window, _| {
+                    window.observe_window_display(move |window, cx| {
+                        moved_to
+                            .borrow_mut()
+                            .push(window.display(cx).map(|display| display.id()));
+                    })
+                }
+            })
+            .unwrap();
+
+        let target_bounds = Bounds::new(point(px(120.), px(80.)), size(px(1604.), px(1318.)));
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(target_bounds, Some(second_id));
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(window.bounds(), target_bounds);
+                assert_eq!(
+                    window.display(cx).map(|display| display.id()),
+                    Some(second_id)
+                );
+            })
+            .unwrap();
+        assert_eq!(*moved_to.borrow(), vec![Some(second_id)]);
+
+        // Opening a window targeting a specific display binds it to that display.
+        let second_window = cx
+            .update(|cx| {
+                cx.open_window_sync(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(target_bounds)),
+                        display_id: Some(second_id),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Empty),
+                )
+            })
+            .unwrap();
+        second_window
+            .update(cx, |_, window, cx| {
+                assert_eq!(
+                    window.display(cx).map(|display| display.id()),
+                    Some(second_id)
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

@@ -452,6 +452,41 @@ impl PlatformWindow for TestWindow {
         lock.bounds.size = size;
     }
 
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let (platform, display_changed) = {
+            let mut lock = self.0.lock();
+            lock.bounds = bounds;
+            let platform = lock.platform.upgrade();
+            let display_changed = if let Some(display_id) = display_id
+                && let Some(platform) = platform.as_ref()
+                && let Some(display) = platform
+                    .displays()
+                    .into_iter()
+                    .find(|display| display.id() == display_id)
+            {
+                let changed = lock.display.id() != display_id;
+                lock.display = display;
+                changed
+            } else {
+                false
+            };
+            (platform, display_changed)
+        };
+        if display_changed && let Some(platform) = platform {
+            let window = self.clone();
+            platform
+                .foreground_executor()
+                .spawn(async move {
+                    let callback = window.0.lock().display_changed_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        window.0.lock().display_changed_callback = Some(callback);
+                    }
+                })
+                .detach();
+        }
+    }
+
     fn scale_factor(&self) -> f32 {
         self.0.lock().scale_factor
     }

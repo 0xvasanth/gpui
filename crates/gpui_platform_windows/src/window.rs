@@ -785,6 +785,38 @@ impl PlatformWindow for WindowsWindow {
             .detach();
     }
 
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let this = self.inner.clone();
+        let display = display_id
+            .and_then(WindowsDisplay::new)
+            .unwrap_or_else(|| self.state.display.get());
+        let physical_bounds = restore_bounds(display, bounds);
+        let rect = calculate_window_rect(physical_bounds, &self.state.border_offset);
+
+        self.inner
+            .executor
+            .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
+                // SAFETY: `this.hwnd` is still live (checked above) and this task runs on the UI thread.
+                unsafe {
+                    SetWindowPos(
+                        this.hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .context("unable to set window bounds")
+                    .log_err();
+                }
+            })
+            .detach();
+    }
+
     fn scale_factor(&self) -> f32 {
         self.state.scale_factor.get()
     }

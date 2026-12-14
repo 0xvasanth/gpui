@@ -36,7 +36,7 @@ use objc2_app_kit::{
     NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
     NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceWillSleepNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
@@ -1353,6 +1353,15 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
             name: ns_string("NSApplicationDidChangeScreenParametersNotification"),
             object: ptr::null_mut::<AnyObject>()
         ];
+        // Posted when sleeping displays wake without a full system wake or
+        // display-parameter change.
+        let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        workspace_center.addObserver_selector_name_object(
+            this,
+            sel!(onScreenParametersChange:),
+            Some(NSWorkspaceScreensDidWakeNotification),
+            None,
+        );
         let platform = get_mac_platform(this);
         let callback = {
             let mut state = platform.0.lock();
