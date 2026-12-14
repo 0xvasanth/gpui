@@ -598,12 +598,21 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.bench_renderer(root, |_, _, cx| cx.notify());
     window.update(|window, _| {
         if matches!(case.pattern, Pattern::Editor) {
-            let counts = window.rendered_scene().primitive_counts();
+            let scene = window.rendered_scene();
+            let counts = scene.primitive_counts();
             assert!(
                 counts.shadows == overlay_count(case.count)
                     && counts.underlines == 16
                     && counts.monochrome_sprites + counts.subpixel_sprites > 100,
                 "incomplete editor frame: {counts:?}"
+            );
+            // Require the intended overlap, not a fixed number of batches:
+            // renderers are free to improve batching.
+            assert!(
+                scene.shadows.windows(2).all(|pair| {
+                    pair[0].bounds.intersects(&pair[1].bounds) && pair[0].order < pair[1].order
+                }),
+                "editor overlays must overlap across draw orders"
             );
         }
         window

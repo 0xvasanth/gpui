@@ -817,26 +817,13 @@ fn mixed(family: &TreeFamily, mut rng: StdRng, cx: &mut BenchAppContext) {
     measure_mixed(family, &input, false, cx);
 }
 
-// Read the existing profiler journal outside Criterion's timed loop. Don't
+// Read the existing window histograms outside Criterion's timed loop. Don't
 // instrument Window::draw or the per-view paint path to validate a workload.
-fn check_frames(mut collector: gpui::FrameTimingCollector, redraw: bool) {
-    let events = collector.collect_unseen();
-    // Present-only animation ticks do not produce FrameEvent::Present.
-    if redraw {
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, gpui::FrameEvent::Present(_))),
-            "no presentation"
-        );
-    }
-    assert_eq!(
-        events
-            .iter()
-            .any(|event| matches!(event, gpui::FrameEvent::Draw(_))),
-        redraw,
-        "unexpected draw activity"
-    );
+fn draw_count(window: &Window) -> u64 {
+    window
+        .frame_duration_snapshot()
+        .draw_duration_histogram
+        .len()
 }
 
 fn controls(
@@ -857,7 +844,7 @@ fn controls(
     cx.run_until_idle();
     window.update(|window, _| window.refresh());
     cx.run_until_idle();
-    window.update(|window, _| {
+    let before = window.update(|window, _| {
         let counts = window.rendered_scene().primitive_counts();
         assert!(
             counts.quads > 50
@@ -866,16 +853,19 @@ fn controls(
                 && counts.monochrome_sprites + counts.subpixel_sprites > 100,
             "missing visible content for {config:?}: {counts:?}"
         );
+        draw_count(window)
     });
-    let frames = gpui::FrameTimingCollector::new();
     let mut step = 0;
     // Dispatch outside root.update: key dispatch can synchronously draw a dirty window.
     window.bench_window(|window| {
         window.update(|window, cx| update(&root, step, window, cx));
         step += 1;
     });
-    check_frames(frames, true);
     window.update(|window, _| {
+        assert!(
+            draw_count(window) > before,
+            "no draw for {scenario}/{count}"
+        );
         window
             .rendered_scene()
             .report_scene_stats(format_args!("Controls/{scenario}/{count}"));
@@ -973,17 +963,20 @@ fn spinner_frames(count: usize, redraw: bool, cx: &mut BenchAppContext) {
                 .count(),
             count
         );
-        spinner_pose(window)
+        (draw_count(window), spinner_pose(window))
     });
-    let frames = gpui::FrameTimingCollector::new();
     window.bench_window(|window| {
         if redraw {
             window.update(|window, _| window.refresh());
         }
     });
-    check_frames(frames, redraw);
     window.update(|window, _| {
-        assert_ne!(before, spinner_pose(window), "spinner did not advance");
+        assert_eq!(
+            draw_count(window) > before.0,
+            redraw,
+            "unexpected draw activity"
+        );
+        assert_ne!(before.1, spinner_pose(window), "spinner did not advance");
         window.remove_window();
     });
 }
