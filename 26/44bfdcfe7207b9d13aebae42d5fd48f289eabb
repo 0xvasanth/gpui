@@ -1,0 +1,90 @@
+crates/gpui_platform_android/java/dev/zed/gpui/GpuiView.java
+  s_b0feb589e39959::t_0cbf343e8f1c48 1-106
+crates/gpui_platform_android/src/android/jni_bridge.rs
+  s_b0feb589e39959::t_d3b790ced724a1 1-129
+crates/gpui_platform_android/examples/android/build-emulator.sh
+  s_b0feb589e39959::t_b0ce85580eaa7f 47-53
+  s_b0feb589e39959::t_f4976e51c01a33 82-86
+  s_b0feb589e39959::t_061b12119b5d1f 6
+  s_b0feb589e39959::t_90888b7dacab55 13
+  s_b0feb589e39959::t_48f68251d1c8f7 61-64,138,147
+  s_b0feb589e39959::t_5fe80494759cff 113-114,118-132
+  s_b0feb589e39959::t_0b164e3089dd5b 11,16,23,37-41,56,69
+  s_b0feb589e39959::t_d9460929f2c1fa 74,76-80
+  s_b0feb589e39959::t_ac604804cc6834 1-5,7-10,12,14-15,17-22,24-36,42-46,54-55,57-60,65-68,70-73,75,81,87-112,115-117,133,142,144-146,148-171
+  s_b0feb589e39959::t_265aa70026a8e8 134-137,139-141,143
+crates/gpui_platform/Cargo.toml
+  s_b0feb589e39959::t_18d324410d448a 92-94
+.github/scripts/android-build-checks.sh
+  s_b0feb589e39959::t_7ccec275ebf364 101-117
+  s_b0feb589e39959::t_30ca04adac9859 1-100,118-129
+crates/gpui_platform_android/src/android/platform.rs
+  s_b0feb589e39959::t_97777ddc1b8599 121-124
+  s_b0feb589e39959::t_d3b790ced724a1 1-120,125-325
+crates/gpui_platform_android/src/gpui_platform_android.rs
+  s_b0feb589e39959::t_e6a4898df0c55e 2,12,15,19-30
+  s_b0feb589e39959::t_36d10bc2583bb3 10,13,18
+  s_b0feb589e39959::t_ffa2bb4dee5a38 1,3-9,11,14,16-17
+crates/gpui_platform_android/src/android/main_pass.rs
+  s_b0feb589e39959::t_3a637a1b0d7de6 37-41
+  s_b0feb589e39959::t_88d4defdf09beb 1-36,42-76
+crates/gpui_platform_android/src/android/display.rs
+  s_b0feb589e39959::t_a46f82a0338a59 1-40
+crates/gpui_platform_android/src/android/logging.rs
+  s_b0feb589e39959::t_0fe51762da5c50 1-52
+Cargo.toml
+  s_b0feb589e39959::t_c33375bc20f4d2 8
+  s_b0feb589e39959::t_18d324410d448a 40
+crates/gpui_platform_android/src/android/surface.rs
+  s_b0feb589e39959::t_07540ddf07f2d9 1-77
+crates/gpui_platform_android/src/android/window.rs
+  s_b0feb589e39959::t_d3b790ced724a1 1-5,7-102,104-141,143-180,182,184-195,197-198,200-210,212-418
+  s_b0feb589e39959::t_97777ddc1b8599 6,103,142,181,183,196,199,211
+crates/gpui_platform/src/gpui_platform.rs
+  s_b0feb589e39959::t_18d324410d448a 66
+crates/gpui_platform_android/src/android.rs
+  s_b0feb589e39959::t_97092cb505dada 1-17,22-39
+  s_b0feb589e39959::t_78cc8427f589ef 18-19
+  s_b0feb589e39959::t_97777ddc1b8599 20-21
+crates/gpui_platform_android/src/android/touch.rs
+  s_b0feb589e39959::t_488b09715c003e 1-129
+Cargo.lock
+  s_b0feb589e39959::t_f927f0ab26552a 845-850,967-976,2290,2300-2316,3127-3142,6608-6616,6635-6649,6668-6709
+crates/gpui_platform_android/Cargo.toml
+  s_b0feb589e39959::t_18d324410d448a 7,17-18,40,42-44
+  s_b0feb589e39959::t_630d2611c7d2e3 1-6,8-16,19-36
+  s_b0feb589e39959::t_c33375bc20f4d2 37-39,41
+release_notes/added/android-platform.md
+  s_b0feb589e39959::t_a78d458c263ba1 1-3
+crates/gpui_platform_android/src/android/timer_queue.rs
+  s_b0feb589e39959::t_4a17779403227f 1-140
+crates/gpui_platform_android/src/android/dispatcher.rs
+  s_b0feb589e39959::t_3a637a1b0d7de6 111-112
+  s_b0feb589e39959::t_78cc8427f589ef 4,28,52,103-107,109-110,113-116,118-123,125-131,151
+  s_b0feb589e39959::t_6d22a03a4af7b6 1-3,5-27,29-51,53-102,108,117,124,132-150,152-205
+crates/gpui_platform_android/examples/android/app/AndroidManifest.xml
+  s_b0feb589e39959::t_f18e3ea260a263 1-27
+crates/gpui_platform_android/examples/android.rs
+  s_b0feb589e39959::t_18d324410d448a 3-5,58
+  s_b0feb589e39959::t_4ff6e7468a32e8 1-2,6-57,59-70
+crates/gpui_platform_android/java/dev/zed/gpui/GpuiActivity.java
+  s_b0feb589e39959::t_4a993b32f97eab 1-37
+.github/scripts/android-emulator-smoke.sh
+  s_b0feb589e39959::t_9431d52a2324ee 1-185
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2644bfdcfe7207b9d13aebae42d5fd48f289eabb",
+  "prompts": {},
+  "sessions": {
+    "s_b0feb589e39959": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ccf9e6fd-8a66-4f97-b517-7556590d735e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": null
+    }
+  }
+}
